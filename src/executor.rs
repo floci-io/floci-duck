@@ -17,7 +17,7 @@ use duckdb::vtab::arrow::WritableVector;
 use std::env;
 use std::ffi::CStr;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use zetasketch_rs::{Aggregator, HyperLogLogPlusPlus};
 
 struct FlociByteLength;
@@ -839,6 +839,254 @@ fn register_sidecar_functions(database: duckdb::ffi::duckdb_database) -> anyhow:
     Ok(())
 }
 
+/// Prefix of the aliases of `TIMESTAMP WITH TIME ZONE` that carry a time zone in their name.
+const ZONED_TIMESTAMP_PREFIX: &str = "tstz_";
+
+/// The most aliases one request can name and still get a cast between every two of them. The
+/// casts grow with the square of the aliases (1000 names took 21 s in a debug build), and any word
+/// of the right shape in the SQL counts as a name, so past this number only the casts to and from
+/// the base type are registered.
+const ZONED_TIMESTAMP_MAX_PAIRED: usize = 32;
+
+/// The most aliases one request can name at all. Every name costs a type and two casts in the
+/// catalog before the SQL runs, and a request body has room for far more words of the right shape
+/// than a query has zones, so a request past this number is refused.
+const ZONED_TIMESTAMP_MAX_TYPES: usize = 1000;
+
+/// Names the alias of `TIMESTAMP WITH TIME ZONE` that stands for values shown in `zone`.
+///
+/// DuckDB prints a type alias unquoted and parses it back in places (ORDER BY does), so the alias
+/// has to be a plain identifier. ASCII letters and digits are kept as they are, case included, and
+/// every other byte becomes an escape that starts with an underscore: `_` is `__`, `/` is `_s`,
+/// `-` is `_m`, `+` is `_p`, `:` is `_c`, and any other byte is `_x` followed by two lowercase hex
+/// digits. `Asia/Tokyo` is `tstz_Asia_sTokyo` and `+05:45` is `tstz__p05_c45`. The encoding is
+/// reversed by [`zoned_timestamp_zone`].
+fn zoned_timestamp_alias(zone: &str) -> String {
+    let mut alias = String::with_capacity(ZONED_TIMESTAMP_PREFIX.len() + zone.len() + 8);
+    alias.push_str(ZONED_TIMESTAMP_PREFIX);
+    for byte in zone.bytes() {
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => alias.push(byte as char),
+            b'_' => alias.push_str("__"),
+            b'/' => alias.push_str("_s"),
+            b'-' => alias.push_str("_m"),
+            b'+' => alias.push_str("_p"),
+            b':' => alias.push_str("_c"),
+            other => alias.push_str(&format!("_x{other:02x}")),
+        }
+    }
+    alias
+}
+
+/// Recovers the zone from a name produced by [`zoned_timestamp_alias`]; `None` for any other name.
+/// DuckDB matches type names without regard to case, so the prefix, the escape letters and the hex
+/// digits are accepted in either case. The letters of the zone itself are returned as written. A
+/// hex escape of a character that has a spelling of its own is refused, so a name that decodes
+/// encodes back to itself, case aside.
+fn zoned_timestamp_zone(alias: &str) -> Option<String> {
+    let prefix = alias.get(..ZONED_TIMESTAMP_PREFIX.len())?;
+    if !prefix.eq_ignore_ascii_case(ZONED_TIMESTAMP_PREFIX) {
+        return None;
+    }
+    let mut encoded = alias[ZONED_TIMESTAMP_PREFIX.len()..].bytes();
+    let mut zone = Vec::new();
+    while let Some(byte) = encoded.next() {
+        if byte != b'_' {
+            if !byte.is_ascii_alphanumeric() {
+                return None;
+            }
+            zone.push(byte);
+            continue;
+        }
+        zone.push(match encoded.next()?.to_ascii_lowercase() {
+            b'_' => b'_',
+            b's' => b'/',
+            b'm' => b'-',
+            b'p' => b'+',
+            b'c' => b':',
+            b'x' => {
+                let digits = [encoded.next()?, encoded.next()?];
+                if !digits.iter().all(u8::is_ascii_hexdigit) {
+                    return None;
+                }
+                let byte = u8::from_str_radix(std::str::from_utf8(&digits).ok()?, 16).ok()?;
+                if byte.is_ascii_alphanumeric() || b"_/-+:".contains(&byte) {
+                    return None;
+                }
+                byte
+            }
+            _ => return None,
+        });
+    }
+    if zone.is_empty() {
+        return None;
+    }
+    String::from_utf8(zone).ok()
+}
+
+/// Finds the zoned timestamp aliases that `statements` name, in the canonical spelling of
+/// [`zoned_timestamp_alias`] and without repeats (a name that differs only in case is a repeat).
+/// Every identifier-shaped word is looked at, wherever it stands, so a name inside a string
+/// literal or a comment counts too; the cost of that is one unused type.
+fn zoned_timestamp_aliases_in(statements: &[&str]) -> Vec<String> {
+    let mut aliases: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for statement in statements {
+        let words = statement
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|word| word.len() > ZONED_TIMESTAMP_PREFIX.len());
+        for word in words {
+            let Some(zone) = zoned_timestamp_zone(word) else {
+                continue;
+            };
+            let alias = zoned_timestamp_alias(&zone);
+            if seen.insert(alias.to_ascii_lowercase()) {
+                aliases.push(alias);
+            }
+        }
+    }
+    aliases
+}
+
+/// Casts between `TIMESTAMP WITH TIME ZONE` and one of its aliases: both hold the same instant, so
+/// the values and their validity are copied as they are. DuckDB hands the input over flattened.
+unsafe extern "C" fn zoned_timestamp_copy_cast(
+    _info: duckdb::ffi::duckdb_function_info,
+    count: duckdb::ffi::idx_t,
+    input: duckdb::ffi::duckdb_vector,
+    output: duckdb::ffi::duckdb_vector,
+) -> bool {
+    use duckdb::ffi;
+
+    let count = count as usize;
+    unsafe {
+        let source = ffi::duckdb_vector_get_data(input).cast::<i64>();
+        let target = ffi::duckdb_vector_get_data(output).cast::<i64>();
+        std::ptr::copy_nonoverlapping(source, target, count);
+        let validity = ffi::duckdb_vector_get_validity(input);
+        if !validity.is_null() {
+            ffi::duckdb_vector_ensure_validity_writable(output);
+            let target = ffi::duckdb_vector_get_validity(output);
+            std::ptr::copy_nonoverlapping(validity, target, count.div_ceil(64));
+        }
+    }
+    true
+}
+
+unsafe fn register_zoned_timestamp_cast(
+    connection: duckdb::ffi::duckdb_connection,
+    source: duckdb::ffi::duckdb_logical_type,
+    target: duckdb::ffi::duckdb_logical_type,
+    implicit_cast_cost: Option<i64>,
+) -> bool {
+    use duckdb::ffi;
+
+    unsafe {
+        let cast = OwnedHandle::new(
+            ffi::duckdb_create_cast_function(),
+            ffi::duckdb_destroy_cast_function,
+        );
+        ffi::duckdb_cast_function_set_source_type(cast.handle, source);
+        ffi::duckdb_cast_function_set_target_type(cast.handle, target);
+        if let Some(cost) = implicit_cast_cost {
+            ffi::duckdb_cast_function_set_implicit_cast_cost(cast.handle, cost);
+        }
+        ffi::duckdb_cast_function_set_function(cast.handle, Some(zoned_timestamp_copy_cast));
+        ffi::duckdb_register_cast_function(connection, cast.handle) == ffi::DuckDBSuccess
+    }
+}
+
+/// Registers the zoned timestamp `aliases` a request names, so a query can keep the zone a value
+/// is shown in as part of its type: `CAST(ts AS tstz_Asia_sTokyo)` holds the same instant, and
+/// `typeof` and `DESCRIBE` report `tstz_Asia_sTokyo` for it through CTEs, subqueries, aggregates,
+/// set operations and ordering. The alias has to come from the C API: `CREATE TYPE ... AS TIMESTAMP
+/// WITH TIME ZONE` resolves to the base type and the name is lost.
+///
+/// An alias casts to the base type implicitly, which is what lets every function that takes a
+/// `TIMESTAMP WITH TIME ZONE` accept it, and the base type casts to an alias only when asked to.
+/// Where an alias meets another type (a comparison, a join key, a set operation, COALESCE), DuckDB
+/// prefers the aliased type and casts the other side to it: the base type through the cast
+/// registered here, and another alias through the cast every pair gets, as long as the request
+/// names no more than [`ZONED_TIMESTAMP_MAX_PAIRED`].
+///
+/// DuckDB resolves a few casts without looking at registered ones, and those fail for an alias
+/// with "Unimplemented type for cast": the left side of `IN`/`ANY`/`ALL` over a subquery of another
+/// type, the bounds of a `RANGE` window frame ordered by an alias, and a `lag`/`lead` default of
+/// another type. The casts ICU registers for the base type (to `DATE`, and the ones that read the
+/// session time zone) are not found for an alias either.
+///
+/// The aliases are taken from the SQL and not registered for every zone up front for two reasons:
+/// a cast for every pair of some 750 zone names is out of reach, and a request that names no alias
+/// pays nothing. A database lives for one request, so its statements name every alias it can use.
+fn register_zoned_timestamp_types(
+    database: duckdb::ffi::duckdb_database,
+    aliases: &[String],
+) -> anyhow::Result<()> {
+    use duckdb::ffi;
+
+    unsafe {
+        let mut registrar: ffi::duckdb_connection = std::ptr::null_mut();
+        if ffi::duckdb_connect(database, &mut registrar) != ffi::DuckDBSuccess {
+            anyhow::bail!("could not open a connection to register the zoned timestamp types");
+        }
+        let registrar = OwnedHandle::new(registrar, ffi::duckdb_disconnect);
+        let base = OwnedHandle::new(
+            ffi::duckdb_create_logical_type(ffi::DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP_TZ),
+            ffi::duckdb_destroy_logical_type,
+        );
+        let mut zoned = Vec::with_capacity(aliases.len());
+        for alias in aliases {
+            let name = std::ffi::CString::new(alias.as_str())?;
+            let logical_type = OwnedHandle::new(
+                ffi::duckdb_create_logical_type(ffi::DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP_TZ),
+                ffi::duckdb_destroy_logical_type,
+            );
+            ffi::duckdb_logical_type_set_alias(logical_type.handle, name.as_ptr());
+            if ffi::duckdb_register_logical_type(
+                registrar.handle,
+                logical_type.handle,
+                std::ptr::null_mut(),
+            ) != ffi::DuckDBSuccess
+            {
+                anyhow::bail!("could not register the zoned timestamp type {alias}");
+            }
+            zoned.push(logical_type);
+        }
+        for (index, logical_type) in zoned.iter().enumerate() {
+            let mut registered = register_zoned_timestamp_cast(
+                registrar.handle,
+                logical_type.handle,
+                base.handle,
+                Some(1),
+            ) && register_zoned_timestamp_cast(
+                registrar.handle,
+                base.handle,
+                logical_type.handle,
+                None,
+            );
+            if zoned.len() <= ZONED_TIMESTAMP_MAX_PAIRED {
+                for (other_index, other) in zoned.iter().enumerate() {
+                    if other_index != index {
+                        registered &= register_zoned_timestamp_cast(
+                            registrar.handle,
+                            logical_type.handle,
+                            other.handle,
+                            None,
+                        );
+                    }
+                }
+            }
+            if !registered {
+                anyhow::bail!(
+                    "could not register the casts of the zoned timestamp type {}",
+                    aliases[index]
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 unsafe fn json_scalar_function(
     parameters: &[duckdb::ffi::duckdb_type],
 ) -> anyhow::Result<duckdb::ffi::duckdb_scalar_function> {
@@ -1571,7 +1819,7 @@ fn apply_variables(sql: &str, variables: &std::collections::HashMap<String, Stri
 struct Database {
     connection: Connection,
     // Declared after `connection` so the fields drop in order: the connection is disconnected
-    // before the database is closed.
+    // before the database is closed. Also the handle the zoned timestamp types are registered on.
     database: RawDatabase,
 }
 
@@ -1587,6 +1835,41 @@ struct RawDatabase(duckdb::ffi::duckdb_database);
 impl Drop for RawDatabase {
     fn drop(&mut self) {
         unsafe { duckdb::ffi::duckdb_close(&mut self.0) };
+    }
+}
+
+impl Database {
+    /// Registers the zoned timestamp types that the request's `statements` name. Call it with all
+    /// of them before the first one runs: see [`register_zoned_timestamp_types`].
+    fn register_zoned_timestamps(&self, statements: &[&str]) -> anyhow::Result<()> {
+        let aliases = zoned_timestamp_aliases_in(statements);
+        if aliases.is_empty() {
+            return Ok(());
+        }
+        if aliases.len() > ZONED_TIMESTAMP_MAX_TYPES {
+            anyhow::bail!(
+                "the request names {} zoned timestamp types (tstz_...), more than the {} one request can use",
+                aliases.len(),
+                ZONED_TIMESTAMP_MAX_TYPES
+            );
+        }
+        // DuckDB loads ICU by itself when a query needs it for a TIMESTAMP WITH TIME ZONE, but not
+        // for an alias of it: `alias + INTERVAL` would find no function instead. A word in the SQL
+        // can look like an alias without being one, so a failure to load is not the request's.
+        if let Err(error) = self.connection.execute_batch("LOAD icu;") {
+            warn!(
+                "Could not load ICU for the zoned timestamp types: {}",
+                error
+            );
+        }
+        if aliases.len() > ZONED_TIMESTAMP_MAX_PAIRED {
+            warn!(
+                "The request names {} zoned timestamp types, more than {}: casts between two of them are not registered",
+                aliases.len(),
+                ZONED_TIMESTAMP_MAX_PAIRED
+            );
+        }
+        register_zoned_timestamp_types(self.database.0, &aliases)
     }
 }
 
@@ -1947,12 +2230,16 @@ pub fn execute_query(req: ExecuteRequest) -> anyhow::Result<()> {
     )?;
     load_extensions(&session);
 
-    if let Some(setup) = &req.setup_sql {
-        if !setup.trim().is_empty() {
-            info!("Executing setup SQL");
-            let setup_sql = apply_variables(setup, &variables);
-            session.execute_batch(&setup_sql)?;
-        }
+    let setup_sql = req
+        .setup_sql
+        .as_deref()
+        .filter(|setup| !setup.trim().is_empty())
+        .map(|setup| apply_variables(setup, &variables));
+    conn.register_zoned_timestamps(&[setup_sql.as_deref().unwrap_or_default(), &sql])?;
+
+    if let Some(setup_sql) = &setup_sql {
+        info!("Executing setup SQL");
+        session.execute_batch(setup_sql)?;
     }
 
     let reach = reachable(&req.s3_endpoint, use_ssl, &url_style, &req.allowed_prefixes);
@@ -2025,6 +2312,12 @@ pub fn execute_query_returning(req: QueryRequest) -> anyhow::Result<QueryOutput>
         &url_style,
     )?;
     load_extensions(&session);
+
+    conn.register_zoned_timestamps(&[
+        req.setup_sql.as_deref().unwrap_or_default(),
+        &req.sql,
+        req.followup_sql.as_deref().unwrap_or_default(),
+    ])?;
 
     if let Some(setup) = &req.setup_sql {
         if !setup.trim().is_empty() {
@@ -4092,5 +4385,825 @@ mod tests {
         assert_eq!(base64_value(b"f"), serde_json::json!("Zg=="));
         assert_eq!(base64_value(b"fo"), serde_json::json!("Zm8="));
         assert_eq!(base64_value(b"foo"), serde_json::json!("Zm9v"));
+    }
+
+    #[test]
+    fn test_zoned_timestamp_alias_names_round_trip() {
+        for (zone, alias) in [
+            ("Asia/Tokyo", "tstz_Asia_sTokyo"),
+            ("UTC", "tstz_UTC"),
+            (
+                "America/Argentina/Buenos_Aires",
+                "tstz_America_sArgentina_sBuenos__Aires",
+            ),
+            ("America/Port-au-Prince", "tstz_America_sPort_mau_mPrince"),
+            ("Etc/GMT+9", "tstz_Etc_sGMT_p9"),
+            ("Etc/GMT-14", "tstz_Etc_sGMT_m14"),
+            ("+09:00", "tstz__p09_c00"),
+            ("-05:45", "tstz__m05_c45"),
+            ("a.b c", "tstz_a_x2eb_x20c"),
+        ] {
+            assert_eq!(zoned_timestamp_alias(zone), alias);
+            assert_eq!(zoned_timestamp_zone(alias).as_deref(), Some(zone));
+        }
+        // Type names are matched without regard to case, so the fixed parts decode in either case
+        // and the letters of the zone come back as written.
+        assert_eq!(
+            zoned_timestamp_zone("TSTZ_ASIA_STOKYO").as_deref(),
+            Some("ASIA/TOKYO")
+        );
+        assert_eq!(zoned_timestamp_zone("tstz_a_X2Eb").as_deref(), Some("a.b"));
+        for not_an_alias in [
+            "tstz_",
+            "tstz",
+            "tstz_Asia_",
+            "tstz_Asia_zTokyo",
+            "tstz_a_x2",
+            "tstz_a_xzz",
+            "tstz_a_xff",
+            // A character with a spelling of its own has only that one.
+            "tstz_a_x2fb",
+            "tstz_a_x41",
+            "tstz_a_x5fb",
+            "tstz_Asia/Tokyo",
+            "timestamptz_Asia_sTokyo",
+        ] {
+            assert_eq!(zoned_timestamp_zone(not_an_alias), None, "{not_an_alias}");
+        }
+    }
+
+    #[test]
+    fn test_zoned_timestamp_alias_names_cover_every_icu_zone() {
+        let conn = open_conn().unwrap();
+        // Installed here too: on a machine that has never run the sidecar no one else has yet.
+        conn.execute_batch("INSTALL icu; LOAD icu;").unwrap();
+        let zones: Vec<String> = conn
+            .prepare("SELECT name FROM pg_timezone_names()")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(zones.len() > 400, "{} zones", zones.len());
+        for zone in &zones {
+            let alias = zoned_timestamp_alias(zone);
+            assert!(
+                alias
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                "{alias}"
+            );
+            assert_eq!(zoned_timestamp_zone(&alias).as_deref(), Some(zone.as_str()));
+            assert_eq!(zoned_timestamp_aliases_in(&[&alias]), vec![alias]);
+        }
+    }
+
+    #[test]
+    fn test_zoned_timestamp_aliases_are_found_in_sql() {
+        assert_eq!(
+            zoned_timestamp_aliases_in(&[
+                "SELECT CAST(a AS tstz_Asia_sTokyo), b::\"tstz__p05_c45\", tstz_not_an_alias",
+                "",
+                "SELECT CAST(c AS TSTZ_asia_stokyo), CAST(d AS tstz_UTC), x.tstz_, mytstz_UTC2",
+            ]),
+            vec!["tstz_Asia_sTokyo", "tstz__p05_c45", "tstz_UTC"]
+        );
+        assert!(
+            zoned_timestamp_aliases_in(&["SELECT TIMESTAMPTZ '2026-12-02 08:22:50+00'"]).is_empty()
+        );
+    }
+
+    const ZONED_INSTANT: &str = "TIMESTAMPTZ '2026-12-02 08:22:50.946+00'";
+    const ZONED_TOKYO: &str = "CAST(TIMESTAMPTZ '2026-12-02 08:22:50.946+00' AS tstz_Asia_sTokyo)";
+    const ZONED_KATHMANDU: &str = "CAST(TIMESTAMPTZ '2026-12-02 08:22:50.946+00' AS tstz__p05_c45)";
+
+    /// A connection with the two aliases the constants above name, as a request naming them gets.
+    fn zoned_conn() -> Database {
+        let conn = open_conn().unwrap();
+        conn.register_zoned_timestamps(&[ZONED_TOKYO, ZONED_KATHMANDU])
+            .unwrap();
+        conn.execute_batch("SET TimeZone = 'UTC';").unwrap();
+        conn
+    }
+
+    fn zoned_error(conn: &Connection, sql: &str) -> String {
+        conn.prepare(sql)
+            .and_then(|mut stmt| stmt.query_row([], |row| row.get::<_, String>(0)))
+            .expect_err(sql)
+            .to_string()
+    }
+
+    fn zoned_text(conn: &Connection, sql: &str) -> String {
+        conn.prepare(sql)
+            .and_then(|mut stmt| stmt.query_row([], |row| row.get::<_, String>(0)))
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    }
+
+    #[test]
+    fn test_zoned_timestamp_alias_reaches_a_locked_down_request() {
+        if let Err(error) = preflight() {
+            eprintln!("skipped, httpfs is not available: {error}");
+            return;
+        }
+        // The alias is named in the setup, the query and the follow-up, and each runs on the
+        // request's session: the query and the follow-up after it is locked down.
+        let output = execute_query_returning(QueryRequest {
+            sql: "SELECT v + INTERVAL 1 DAY AS next, CAST(v AS tstz__p05_c45) AS other \
+                  FROM zoned_view"
+                .to_string(),
+            s3_endpoint: "http://127.0.0.1:9".to_string(),
+            s3_region: None,
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_use_ssl: None,
+            s3_url_style: None,
+            setup_sql: Some(format!(
+                "SET TimeZone = 'UTC'; CREATE VIEW zoned_view AS SELECT {ZONED_TOKYO} AS v;"
+            )),
+            typed_values: false,
+            followup_sql: Some("SELECT CAST(v AS tstz_UTC) AS utc FROM zoned_view".to_string()),
+            arrow_ipc: false,
+            allowed_statement_types: vec!["SELECT".to_string()],
+            allowed_prefixes: Vec::new(),
+        })
+        .unwrap();
+        let type_names = |columns: &[Column]| -> Vec<String> {
+            columns.iter().map(|c| c.type_name.clone()).collect()
+        };
+        // Arithmetic needs ICU, loaded before the lockdown, and gives the base type.
+        assert_eq!(
+            type_names(&output.columns),
+            vec!["TIMESTAMP WITH TIME ZONE", "tstz__p05_c45"]
+        );
+        assert_eq!(output.rows.len(), 1);
+        assert_eq!(
+            type_names(&output.followup.unwrap().columns),
+            vec!["tstz_UTC"]
+        );
+    }
+
+    #[test]
+    fn test_zoned_timestamp_alias_is_the_reported_type() {
+        let conn = zoned_conn();
+        let t = ZONED_TOKYO;
+        for (expression, expected) in [
+            (t.to_string(), "tstz_Asia_sTokyo"),
+            (ZONED_KATHMANDU.to_string(), "tstz__p05_c45"),
+            // Type names are case-insensitive and the registered spelling is the one reported.
+            (
+                format!("CAST({ZONED_INSTANT} AS TSTZ_ASIA_STOKYO)"),
+                "tstz_Asia_sTokyo",
+            ),
+            (
+                format!("{ZONED_INSTANT}::\"tstz_Asia_sTokyo\""),
+                "tstz_Asia_sTokyo",
+            ),
+            (
+                "CAST(TIMESTAMP '2026-12-02 08:22:50' AS tstz_Asia_sTokyo)".to_string(),
+                "tstz_Asia_sTokyo",
+            ),
+            (
+                "CAST('2026-12-02 08:22:50+00' AS tstz_Asia_sTokyo)".to_string(),
+                "tstz_Asia_sTokyo",
+            ),
+            (
+                "CAST(NULL AS tstz_Asia_sTokyo)".to_string(),
+                "tstz_Asia_sTokyo",
+            ),
+            (format!("COALESCE(NULL, {t})"), "tstz_Asia_sTokyo"),
+            (
+                format!("COALESCE({t}, {ZONED_INSTANT})"),
+                "tstz_Asia_sTokyo",
+            ),
+            (format!("greatest({t}, {t})"), "tstz_Asia_sTokyo"),
+            (format!("[{t}]"), "tstz_Asia_sTokyo[]"),
+            (format!("{{'at': {t}}}"), "STRUCT(\"at\" tstz_Asia_sTokyo)"),
+            // The base type takes the zone away again, and so does arithmetic.
+            (
+                format!("CAST({t} AS TIMESTAMPTZ)"),
+                "TIMESTAMP WITH TIME ZONE",
+            ),
+            (format!("{t} + INTERVAL 1 DAY"), "TIMESTAMP WITH TIME ZONE"),
+            (
+                format!("date_trunc('hour', {t})"),
+                "TIMESTAMP WITH TIME ZONE",
+            ),
+        ] {
+            assert_eq!(
+                zoned_text(&conn, &format!("SELECT typeof({expression})")),
+                expected,
+                "typeof({expression})"
+            );
+            assert_eq!(
+                zoned_text(
+                    &conn,
+                    &format!("SELECT column_type FROM (DESCRIBE SELECT {expression} AS v)")
+                ),
+                expected,
+                "DESCRIBE {expression}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_zoned_timestamp_alias_survives_the_query() {
+        let conn = zoned_conn();
+        let t = ZONED_TOKYO;
+        let source = format!("(SELECT {t} AS v UNION ALL SELECT {t} + INTERVAL 1 HOUR)");
+        for (label, sql) in [
+            (
+                "cte",
+                format!("WITH c AS (SELECT {t} AS v) SELECT typeof(v) FROM c"),
+            ),
+            (
+                "nested cte",
+                format!(
+                    "WITH c AS (SELECT {t} AS v), d AS (SELECT v FROM c) SELECT typeof(v) FROM d"
+                ),
+            ),
+            (
+                "subquery",
+                format!("SELECT typeof(v) FROM (SELECT v FROM (SELECT {t} AS v))"),
+            ),
+            (
+                "scalar subquery",
+                format!("SELECT typeof((SELECT v FROM (SELECT {t} AS v)))"),
+            ),
+            (
+                "coalesce",
+                format!("SELECT typeof(COALESCE(v, v)) FROM (SELECT {t} AS v)"),
+            ),
+            (
+                "max",
+                format!("SELECT typeof(max(v)) FROM (SELECT {t} AS v)"),
+            ),
+            (
+                "min",
+                format!("SELECT typeof(min(v)) FROM (SELECT {t} AS v)"),
+            ),
+            (
+                "any_value",
+                format!("SELECT typeof(any_value(v)) FROM (SELECT {t} AS v)"),
+            ),
+            (
+                "lag",
+                format!("SELECT typeof(lag(v) OVER ()) FROM (SELECT {t} AS v)"),
+            ),
+            (
+                "max over",
+                format!("SELECT typeof(max(v) OVER (ORDER BY v)) FROM (SELECT {t} AS v)"),
+            ),
+            (
+                "union all",
+                format!("SELECT typeof(v) FROM (SELECT {t} AS v UNION ALL SELECT {t}) LIMIT 1"),
+            ),
+            (
+                "union",
+                format!("SELECT typeof(v) FROM (SELECT {t} AS v UNION SELECT {t})"),
+            ),
+            (
+                "union with the base type",
+                format!(
+                    "SELECT typeof(v) FROM (SELECT {ZONED_INSTANT} AS v UNION ALL SELECT {t}) LIMIT 1"
+                ),
+            ),
+            (
+                "group by",
+                format!("SELECT typeof(v) FROM (SELECT {t} AS v) GROUP BY v"),
+            ),
+            (
+                "distinct",
+                format!("SELECT typeof(v) FROM (SELECT DISTINCT v FROM (SELECT {t} AS v))"),
+            ),
+            (
+                "order by",
+                format!("SELECT typeof(v) FROM (SELECT {t} AS v) ORDER BY v DESC"),
+            ),
+            (
+                "order by in a subquery",
+                format!("SELECT typeof(v) FROM (SELECT {t} AS v ORDER BY v)"),
+            ),
+            (
+                "where",
+                format!("SELECT typeof(v) FROM (SELECT {t} AS v) WHERE v IS NOT NULL"),
+            ),
+            (
+                "join",
+                format!(
+                    "SELECT typeof(a.v) FROM (SELECT {t} AS v) a JOIN (SELECT {t} AS v) b ON a.v = b.v"
+                ),
+            ),
+            (
+                "unnest",
+                format!("SELECT typeof(u) FROM (SELECT unnest([{t}]) AS u)"),
+            ),
+        ] {
+            assert_eq!(zoned_text(&conn, &sql), "tstz_Asia_sTokyo", "{label}");
+        }
+        // The values, not only the type, come through: max and ordering go by instant.
+        assert_eq!(
+            zoned_text(
+                &conn,
+                &format!("SELECT CAST(max(v) AS VARCHAR) FROM {source}")
+            ),
+            "2026-12-02 09:22:50.946+00"
+        );
+        assert_eq!(
+            zoned_text(
+                &conn,
+                &format!("SELECT CAST(v AS VARCHAR) FROM {source} ORDER BY v DESC LIMIT 1")
+            ),
+            "2026-12-02 09:22:50.946+00"
+        );
+        conn.execute_batch(&format!("CREATE VIEW zoned_view AS SELECT {t} AS v"))
+            .unwrap();
+        assert_eq!(
+            zoned_text(&conn, "SELECT typeof(v) FROM zoned_view"),
+            "tstz_Asia_sTokyo"
+        );
+    }
+
+    #[test]
+    fn test_zoned_timestamp_compares_by_instant() {
+        let conn = zoned_conn();
+        let t = ZONED_TOKYO;
+        let k = ZONED_KATHMANDU;
+        let p = ZONED_INSTANT;
+        let later = "CAST(TIMESTAMPTZ '2026-12-02 08:22:51+00' AS tstz__p05_c45)";
+        for (expression, expected) in [
+            // Against the base type, in either order.
+            (format!("{t} = {p}"), "true"),
+            (format!("{p} = {t}"), "true"),
+            (format!("{t} < {p}"), "false"),
+            (
+                format!("{t} < TIMESTAMPTZ '2026-12-02 17:22:50.946+09'"),
+                "false",
+            ),
+            (
+                format!("{t} = TIMESTAMPTZ '2026-12-02 17:22:50.946+09'"),
+                "true",
+            ),
+            // Against another zone's alias: the same instant is equal whatever the two zones are.
+            (format!("{t} = {k}"), "true"),
+            (format!("{k} = {t}"), "true"),
+            (format!("{t} <> {k}"), "false"),
+            (format!("{t} < {later}"), "true"),
+            (format!("{later} > {t}"), "true"),
+            (format!("{t} IS NOT DISTINCT FROM {k}"), "true"),
+            // Against a plain TIMESTAMP, a DATE and a string.
+            (format!("{t} > TIMESTAMP '2026-12-02 08:00:00'"), "true"),
+            (format!("{t} < TIMESTAMP '2026-12-02 08:00:00'"), "false"),
+            (format!("{t} = TIMESTAMP '2026-12-02 08:22:50.946'"), "true"),
+            (format!("{t} > DATE '2026-12-02'"), "true"),
+            (format!("{t} = '2026-12-02 08:22:50.946+00'"), "true"),
+            (format!("{t} BETWEEN {p} AND {later}"), "true"),
+            (format!("{t} BETWEEN {later} AND {later}"), "false"),
+            (
+                format!(
+                    "{t} BETWEEN TIMESTAMP '2026-12-02 08:00:00' AND TIMESTAMP '2026-12-02 09:00:00'"
+                ),
+                "true",
+            ),
+            (format!("{t} IN ({p}, {later})"), "true"),
+            (format!("{t} IN ({k})"), "true"),
+            (format!("{t} IN ({later})"), "false"),
+            (
+                format!("{t} NOT IN ({later}, TIMESTAMPTZ '2026-01-01 00:00:00+00')"),
+                "true",
+            ),
+            (format!("{t} - {k}"), "00:00:00"),
+            (format!("{later} - {t}"), "00:00:00.054"),
+            (format!("date_diff('millisecond', {t}, {later})"), "54"),
+            (format!("epoch_ms({t})"), "1796199770946"),
+            (format!("greatest({t}, {later}) = {later}"), "true"),
+            (format!("COALESCE(NULL, {t}, {k}) = {p}"), "true"),
+            (
+                format!("CASE WHEN true THEN {t} ELSE {k} END = {p}"),
+                "true",
+            ),
+            // One alias casts to another and keeps the instant.
+            (format!("CAST({t} AS tstz__p05_c45) = {p}"), "true"),
+            (
+                format!("typeof(CAST({t} AS tstz__p05_c45))"),
+                "tstz__p05_c45",
+            ),
+        ] {
+            assert_eq!(
+                zoned_text(&conn, &format!("SELECT CAST({expression} AS VARCHAR)")),
+                expected,
+                "{expression}"
+            );
+        }
+        for (label, sql, expected) in [
+            (
+                "join with the base type",
+                format!(
+                    "SELECT count(*)::VARCHAR FROM (SELECT {t} AS v) a JOIN (SELECT {p} AS w) b ON a.v = b.w"
+                ),
+                "1",
+            ),
+            (
+                "join across zones",
+                format!(
+                    "SELECT count(*)::VARCHAR FROM (SELECT {t} AS v) a JOIN (SELECT {k} AS v) b USING (v)"
+                ),
+                "1",
+            ),
+            (
+                "join with a plain timestamp",
+                format!(
+                    "SELECT count(*)::VARCHAR FROM (SELECT {t} AS v) a \
+                     JOIN (SELECT TIMESTAMP '2026-12-02 08:22:50.946' AS w) b ON a.v = b.w"
+                ),
+                "1",
+            ),
+            (
+                "join that matches nothing",
+                format!(
+                    "SELECT count(*)::VARCHAR FROM (SELECT {t} AS v) a JOIN (SELECT {later} AS v) b USING (v)"
+                ),
+                "0",
+            ),
+            (
+                "distinct across zones",
+                format!(
+                    "SELECT count(*)::VARCHAR FROM (SELECT DISTINCT v FROM (SELECT {t} AS v UNION ALL SELECT {k}))"
+                ),
+                "1",
+            ),
+            (
+                "distinct keeps different instants",
+                format!(
+                    "SELECT count(DISTINCT v)::VARCHAR FROM (SELECT {t} AS v UNION ALL SELECT {later} UNION ALL SELECT {p})"
+                ),
+                "2",
+            ),
+            (
+                "union across zones",
+                format!("SELECT count(*)::VARCHAR FROM (SELECT {t} AS v UNION SELECT {k})"),
+                "1",
+            ),
+            (
+                "group by across zones",
+                format!(
+                    "SELECT string_agg(n::VARCHAR, ',' ORDER BY n) FROM (SELECT count(*) AS n FROM \
+                     (SELECT {t} AS v UNION ALL SELECT {k} UNION ALL SELECT {later}) GROUP BY v)"
+                ),
+                "1,2",
+            ),
+            // Mixed zones settle on one type: the first for a set operation, the last for CASE.
+            (
+                "union of two zones takes the first",
+                format!("SELECT typeof(v) FROM (SELECT {t} AS v UNION ALL SELECT {k}) LIMIT 1"),
+                "tstz_Asia_sTokyo",
+            ),
+            (
+                "case of two zones takes the last",
+                format!("SELECT typeof(CASE WHEN true THEN {t} ELSE {k} END)"),
+                "tstz__p05_c45",
+            ),
+        ] {
+            assert_eq!(zoned_text(&conn, &sql), expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn test_zoned_timestamp_casts_keep_values_and_nulls() {
+        let conn = zoned_conn();
+        // More rows than one vector holds, a third of them NULL, cast to the alias and back.
+        let sql = "SELECT count(v)::VARCHAR || '/' || count(*)::VARCHAR || '/' || \
+                   count(*) FILTER (WHERE CAST(v AS TIMESTAMPTZ) IS NOT DISTINCT FROM b)::VARCHAR \
+                   FROM (SELECT b, CAST(b AS tstz_Asia_sTokyo) AS v FROM (SELECT CASE WHEN i % 3 = 0 \
+                   THEN NULL ELSE TIMESTAMPTZ '2026-01-01 00:00:00+00' + to_seconds(i) END AS b \
+                   FROM range(5000) r(i)))";
+        assert_eq!(zoned_text(&conn, sql), "3333/5000/5000");
+        // One list longer than a vector: its elements reach the cast in a single call.
+        let sql = "SELECT count(v)::VARCHAR || '/' || count(*)::VARCHAR || '/' || \
+                   count(*) FILTER (WHERE v IS NOT DISTINCT FROM b)::VARCHAR \
+                   FROM (SELECT unnest(bs) AS b, \
+                   unnest(CAST(CAST(bs AS tstz_Asia_sTokyo[]) AS TIMESTAMPTZ[])) AS v \
+                   FROM (SELECT list(CASE WHEN i % 3 = 0 THEN NULL ELSE \
+                   TIMESTAMPTZ '2026-01-01 00:00:00+00' + to_seconds(i) END ORDER BY i) AS bs \
+                   FROM range(5000) r(i)))";
+        assert_eq!(zoned_text(&conn, sql), "3333/5000/5000");
+        assert_eq!(
+            zoned_text(
+                &conn,
+                "SELECT COALESCE(CAST(CAST(NULL AS tstz_Asia_sTokyo) AS VARCHAR), 'null')"
+            ),
+            "null"
+        );
+        // The value reads as the base type does: the zone is in the type, not in the text.
+        for (expression, expected) in [
+            (
+                format!("CAST({ZONED_TOKYO} AS VARCHAR)"),
+                "2026-12-02 08:22:50.946+00",
+            ),
+            (
+                format!("CAST(CAST({ZONED_TOKYO} AS TIMESTAMP) AS VARCHAR)"),
+                "2026-12-02 08:22:50.946",
+            ),
+            (format!("hour({ZONED_TOKYO})::VARCHAR"), "8"),
+            (
+                format!("floci_to_json_string({ZONED_TOKYO})"),
+                "\"2026-12-02T08:22:50.946Z\"",
+            ),
+            (
+                "CAST(CAST('2026-12-02 08:22:50+09' AS tstz_Asia_sTokyo) AS VARCHAR)".to_string(),
+                "2026-12-01 23:22:50+00",
+            ),
+        ] {
+            assert_eq!(
+                zoned_text(&conn, &format!("SELECT {expression}")),
+                expected,
+                "{expression}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_zoned_timestamp_columns_and_values_in_query_results() {
+        let conn = zoned_conn();
+        let sql = format!(
+            "WITH c AS (SELECT {ZONED_TOKYO} AS ts) \
+             SELECT max(ts) AS ts, [ts] AS list, {ZONED_INSTANT} AS base FROM c GROUP BY ts"
+        );
+        let session = conn.session().unwrap();
+        let (columns, rows) = run_statement(&session, &sql, &types(&["SELECT"]), true).unwrap();
+        let types: Vec<(&str, &str)> = columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.type_name.as_str()))
+            .collect();
+        assert_eq!(
+            types,
+            vec![
+                ("ts", "tstz_Asia_sTokyo"),
+                ("list", "tstz_Asia_sTokyo[]"),
+                ("base", "TIMESTAMP WITH TIME ZONE"),
+            ]
+        );
+        // The value keeps the encoding of the base type: the instant in UTC.
+        assert_eq!(rows[0]["ts"], serde_json::json!("2026-12-02T08:22:50.946Z"));
+        assert_eq!(
+            rows[0]["list"],
+            serde_json::json!(["2026-12-02T08:22:50.946Z"])
+        );
+        assert_eq!(rows[0]["base"], rows[0]["ts"]);
+    }
+
+    #[test]
+    fn test_zoned_timestamp_functions_work_on_a_fresh_connection() {
+        // Nothing here loads ICU before the alias is used, as in a request.
+        let conn = open_conn().unwrap();
+        conn.register_zoned_timestamps(&[ZONED_TOKYO]).unwrap();
+        assert_eq!(
+            zoned_text(
+                &conn,
+                &format!("SELECT typeof({ZONED_TOKYO} + INTERVAL 1 HOUR)")
+            ),
+            "TIMESTAMP WITH TIME ZONE"
+        );
+        assert_eq!(
+            zoned_text(
+                &conn,
+                &format!("SELECT epoch_ms({ZONED_TOKYO} + INTERVAL 1 HOUR)::VARCHAR")
+            ),
+            "1796203370946"
+        );
+    }
+
+    /// The shapes below work for the base type and not for an alias. They are pinned so a DuckDB
+    /// upgrade that changes one shows up, and so the way around each stays checked.
+    #[test]
+    fn test_zoned_timestamp_shapes_that_need_the_base_type() {
+        let conn = zoned_conn();
+        conn.execute_batch(
+            "CREATE TABLE zt AS SELECT CAST(b AS tstz_Asia_sTokyo) AS z, b, i FROM (SELECT \
+             TIMESTAMPTZ '2026-12-02 00:00:00+00' + to_minutes(i::INTEGER) AS b, i FROM range(300) r(i));
+             CREATE TABLE zk AS SELECT CAST(b AS tstz__p05_c45) AS z FROM zt WHERE i % 2 = 0;",
+        )
+        .unwrap();
+        let unimplemented = "Unimplemented type for cast";
+        for (failing, working, expected) in [
+            // DuckDB plans these casts without the registered ones.
+            (
+                "SELECT count(*)::VARCHAR FROM zt WHERE z IN (SELECT b FROM zt WHERE i < 10)",
+                "SELECT count(*)::VARCHAR FROM zt WHERE CAST(z AS TIMESTAMPTZ) IN (SELECT b FROM zt WHERE i < 10)",
+                "10",
+            ),
+            (
+                "SELECT count(*)::VARCHAR FROM zt WHERE z = ANY (SELECT z FROM zk)",
+                "SELECT count(*)::VARCHAR FROM zt WHERE CAST(z AS TIMESTAMPTZ) = ANY (SELECT CAST(z AS TIMESTAMPTZ) FROM zk)",
+                "150",
+            ),
+            (
+                "SELECT max(c)::VARCHAR FROM (SELECT count(*) OVER (ORDER BY z RANGE BETWEEN \
+                 INTERVAL 1 HOUR PRECEDING AND CURRENT ROW) AS c FROM zt)",
+                "SELECT max(c)::VARCHAR FROM (SELECT count(*) OVER (ORDER BY CAST(z AS TIMESTAMPTZ) RANGE BETWEEN \
+                 INTERVAL 1 HOUR PRECEDING AND CURRENT ROW) AS c FROM zt)",
+                "61",
+            ),
+            (
+                "SELECT count(l)::VARCHAR FROM (SELECT lag(z, 1, TIMESTAMPTZ '2000-01-01 00:00:00+00') \
+                 OVER (ORDER BY i) AS l FROM zt)",
+                "SELECT count(l)::VARCHAR FROM (SELECT lag(z, 1, CAST(TIMESTAMPTZ '2000-01-01 00:00:00+00' \
+                 AS tstz_Asia_sTokyo)) OVER (ORDER BY i) AS l FROM zt)",
+                "300",
+            ),
+            // The casts ICU registers for the base type are not found for an alias.
+            (
+                "SELECT CAST(z AS DATE)::VARCHAR FROM zt WHERE i = 0",
+                "SELECT CAST(CAST(z AS TIMESTAMPTZ) AS DATE)::VARCHAR FROM zt WHERE i = 0",
+                "2026-12-02",
+            ),
+        ] {
+            assert!(
+                zoned_error(&conn, failing).contains(unimplemented),
+                "{failing}"
+            );
+            assert_eq!(zoned_text(&conn, working), expected, "{working}");
+        }
+        // A string that names its zone is read by ICU's cast, which an alias does not get.
+        assert!(
+            zoned_error(
+                &conn,
+                "SELECT CAST(CAST('2026-12-02 09:00:00 Asia/Tokyo' AS tstz_Asia_sTokyo) AS VARCHAR)"
+            )
+            .contains("not UTC")
+        );
+        assert_eq!(
+            zoned_text(
+                &conn,
+                "SELECT CAST(CAST(CAST('2026-12-02 09:00:00 Asia/Tokyo' AS TIMESTAMPTZ) AS tstz_Asia_sTokyo) AS VARCHAR)"
+            ),
+            "2026-12-02 00:00:00+00"
+        );
+        // TRY_CAST hides the missing cast as a NULL.
+        assert_eq!(
+            zoned_text(
+                &conn,
+                "SELECT COALESCE(TRY_CAST(z AS DATE)::VARCHAR, 'null') FROM zt WHERE i = 0"
+            ),
+            "null"
+        );
+        // The same shapes over one alias, or with the alias on the right, need no cast.
+        for (sql, expected) in [
+            (
+                "SELECT count(*)::VARCHAR FROM zt WHERE z IN (SELECT z FROM zt WHERE i < 10)",
+                "10",
+            ),
+            (
+                "SELECT count(*)::VARCHAR FROM zt WHERE b IN (SELECT z FROM zt WHERE i < 10)",
+                "10",
+            ),
+            (
+                "SELECT count(*)::VARCHAR FROM zt WHERE z IN (TIMESTAMPTZ '2026-12-02 00:00:00+00', b)",
+                "300",
+            ),
+            (
+                "SELECT count(*)::VARCHAR FROM zt WHERE EXISTS (SELECT 1 FROM zk WHERE zk.z = zt.z)",
+                "150",
+            ),
+            ("SELECT count(*)::VARCHAR FROM zt JOIN zk USING (z)", "150"),
+            (
+                "SELECT count(*)::VARCHAR FROM zt a ASOF JOIN zk c ON a.z >= c.z",
+                "300",
+            ),
+        ] {
+            assert_eq!(zoned_text(&conn, sql), expected, "{sql}");
+        }
+        // The base type takes the alias of the other side, whichever comes first.
+        assert_eq!(
+            zoned_text(
+                &conn,
+                "SELECT typeof(v) FROM (SELECT b AS v FROM zt UNION ALL SELECT z FROM zk) LIMIT 1"
+            ),
+            "tstz__p05_c45"
+        );
+        assert_eq!(
+            zoned_text(&conn, "SELECT typeof(COALESCE(b, z)) FROM zt LIMIT 1"),
+            "tstz_Asia_sTokyo"
+        );
+    }
+
+    /// Conversions between an alias and other types do not read the session time zone, unlike
+    /// the ones ICU provides for the base type: they take the UTC reading.
+    #[test]
+    fn test_zoned_timestamp_conversions_ignore_the_session_time_zone() {
+        let conn = zoned_conn();
+        conn.execute_batch("SET TimeZone = 'Asia/Tokyo';").unwrap();
+        let z = ZONED_TOKYO;
+        let b = ZONED_INSTANT;
+        for (expression, expected) in [
+            (
+                format!("CAST({z} AS VARCHAR)"),
+                "2026-12-02 08:22:50.946+00",
+            ),
+            (
+                format!("CAST({b} AS VARCHAR)"),
+                "2026-12-02 17:22:50.946+09",
+            ),
+            (
+                format!("CAST(CAST({z} AS TIMESTAMP) AS VARCHAR)"),
+                "2026-12-02 08:22:50.946",
+            ),
+            (
+                format!("CAST(CAST({b} AS TIMESTAMP) AS VARCHAR)"),
+                "2026-12-02 17:22:50.946",
+            ),
+            (
+                format!("CAST({z} = TIMESTAMP '2026-12-02 08:22:50.946' AS VARCHAR)"),
+                "true",
+            ),
+            (
+                format!("CAST({b} = TIMESTAMP '2026-12-02 17:22:50.946' AS VARCHAR)"),
+                "true",
+            ),
+            (
+                "CAST(epoch_ms(CAST('2026-12-02 08:22:50.946' AS tstz_Asia_sTokyo)) AS VARCHAR)"
+                    .to_string(),
+                "1796199770946",
+            ),
+            (
+                "CAST(epoch_ms(CAST('2026-12-02 17:22:50.946' AS TIMESTAMPTZ)) AS VARCHAR)"
+                    .to_string(),
+                "1796199770946",
+            ),
+            // Through the base type the session time zone applies again.
+            (
+                format!("CAST(CAST({z} AS TIMESTAMPTZ) AS VARCHAR)"),
+                "2026-12-02 17:22:50.946+09",
+            ),
+            (format!("CAST(hour({z}) AS VARCHAR)"), "17"),
+            // Against the base type and another alias nothing is converted.
+            (format!("CAST({z} = {b} AS VARCHAR)"), "true"),
+            (format!("CAST({z} = {ZONED_KATHMANDU} AS VARCHAR)"), "true"),
+        ] {
+            assert_eq!(
+                zoned_text(&conn, &format!("SELECT {expression}")),
+                expected,
+                "{expression}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_zoned_timestamp_pair_casts_stop_past_the_limit() {
+        let names = |count: usize| -> String {
+            (0..count)
+                .map(|i| zoned_timestamp_alias(&format!("Zone/{i}")))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let across =
+            "SELECT CAST(CAST(now() AS tstz_Zone_s0) = CAST(now() AS tstz_Zone_s1) AS VARCHAR)";
+        let with_base = "SELECT CAST(CAST(now() AS tstz_Zone_s0) = now() AS VARCHAR)";
+
+        let conn = open_conn().unwrap();
+        conn.register_zoned_timestamps(&[&names(ZONED_TIMESTAMP_MAX_PAIRED)])
+            .unwrap();
+        assert_eq!(zoned_text(&conn, across), "true");
+
+        let conn = open_conn().unwrap();
+        conn.register_zoned_timestamps(&[&names(ZONED_TIMESTAMP_MAX_PAIRED + 1)])
+            .unwrap();
+        assert!(zoned_error(&conn, across).contains("Unimplemented type for cast"));
+        assert_eq!(zoned_text(&conn, with_base), "true");
+        // Many names stay cheap: the registrations grow with the names, not their square.
+        let conn = open_conn().unwrap();
+        let start = std::time::Instant::now();
+        conn.register_zoned_timestamps(&[&names(ZONED_TIMESTAMP_MAX_TYPES)])
+            .unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(zoned_text(&conn, with_base), "true");
+        // One more than that is refused before anything is registered.
+        let conn = open_conn().unwrap();
+        let error = conn
+            .register_zoned_timestamps(&[&names(ZONED_TIMESTAMP_MAX_TYPES + 1)])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("1001 zoned timestamp types"), "{error}");
+        let count = "SELECT count(*)::VARCHAR FROM duckdb_types() WHERE type_name ILIKE 'tstz\\_%' ESCAPE '\\'";
+        assert_eq!(zoned_text(&conn, count), "0");
+    }
+
+    #[test]
+    fn test_zoned_timestamp_types_exist_only_when_the_sql_names_them() {
+        let conn = open_conn().unwrap();
+        let count = "SELECT count(*)::VARCHAR FROM duckdb_types() WHERE type_name ILIKE 'tstz\\_%' ESCAPE '\\'";
+        assert_eq!(zoned_text(&conn, count), "0");
+        assert!(
+            conn.prepare(&format!("SELECT {ZONED_TOKYO}"))
+                .unwrap_err()
+                .to_string()
+                .contains("tstz_Asia_sTokyo")
+        );
+        conn.register_zoned_timestamps(&["SELECT 1", "SELECT CAST(x AS tstz_Europe_sParis)"])
+            .unwrap();
+        assert_eq!(zoned_text(&conn, count), "1");
+        assert_eq!(
+            zoned_text(&conn, "SELECT typeof(CAST(now() AS tstz_Europe_sParis))"),
+            "tstz_Europe_sParis"
+        );
     }
 }

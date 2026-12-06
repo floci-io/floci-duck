@@ -39,6 +39,7 @@
 - **Athena Mode:** Triggered by `output_s3_path` (an `s3://` path). Wraps the single query in `sql` in a `COPY (...) TO 'path' (FORMAT CSV, HEADER)` statement.
 - **Firehose Mode:** Triggered when `output_s3_path` is absent. Runs `sql` as provided, if it is one statement of an allowed type.
 - **`/query` results:** responses list `columns` (name and exact DuckDB type from `DESCRIBE`). `typed_values` encodes values losslessly, `followup_sql` runs a second statement in the same session and returns it as `followup`, and `arrow_ipc` returns base64 Arrow IPC messages in `arrow` instead of JSON rows. See the README for the encodings.
+- **Zoned timestamp types:** a type name `tstz_<encoded zone>` (e.g. `tstz_Asia_sTokyo`) found in a request's SQL is registered for that request as an alias of `TIMESTAMP WITH TIME ZONE`, so the zone reaches `DESCRIBE` and `columns`. The encoding is in the README.
 - **Variable substitution:** `{{key}}` placeholders in `sql` and `setup_sql` are replaced with values from the `variables` map before execution.
 
 ## Build & Deployment
