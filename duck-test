@@ -10,6 +10,7 @@ S3_REGION="${FLOCI_DUCK_S3_REGION:-us-east-1}"
 S3_ACCESS_KEY="${FLOCI_DUCK_S3_ACCESS_KEY:-flociadmin}"
 S3_SECRET_KEY="${FLOCI_DUCK_S3_SECRET_KEY:-flociadmin}"
 BUCKET="${FLOCI_DUCK_BUCKET:-test-bucket}"
+TOKEN="${FLOCI_DUCK_TOKEN:-}"
 VERBOSE=false
 
 # ── Counters ──────────────────────────────────────────────────────────────────
@@ -38,19 +39,24 @@ vinfo() { if $VERBOSE; then info "$@"; fi; }  # verbose-only info
 body_of()   { echo "$1" | sed '$d'; }
 status_of() { echo "$1" | tail -n1; }
 
-# POST to /query, return body\nstatus
-post_query() {
-    curl -s -w '\n%{http_code}' -X POST "$BASE_URL/query" \
+# POST a JSON body to an API path with the bearer token when one is set, return body\nstatus.
+# Extra curl arguments (such as headers) may follow the body.
+post_api() {
+    local path="$1" body="$2"
+    shift 2
+    local auth=()
+    [[ -n "$TOKEN" ]] && auth=(-H "Authorization: Bearer $TOKEN")
+    curl -s -w '\n%{http_code}' -X POST "$BASE_URL$path" \
         -H "Content-Type: application/json" \
-        -d "$1"
+        ${auth[@]+"${auth[@]}"} "$@" \
+        -d "$body"
 }
 
+# POST to /query, return body\nstatus
+post_query() { post_api /query "$1"; }
+
 # POST to /execute, return body\nstatus
-post_execute() {
-    curl -s -w '\n%{http_code}' -X POST "$BASE_URL/execute" \
-        -H "Content-Type: application/json" \
-        -d "$1"
-}
+post_execute() { post_api /execute "$1"; }
 
 # Shared S3 fields for JSON payloads
 s3_fields() {
@@ -199,6 +205,7 @@ EOF
   "setup_sql": "CREATE TABLE t AS SELECT * FROM range(3) r(x);",
   "sql": "DELETE FROM t WHERE x = 0",
   "followup_sql": "SELECT count(*) AS n FROM t",
+  "allowed_statement_types": ["DELETE", "SELECT"],
   $(s3_fields)
 }
 EOF
@@ -219,13 +226,10 @@ EOF
     [[ "$arrow_rows" -eq 5 ]] || fail "  arrow row count mismatch"
 
     # x-correlation-id
-    raw=$(curl -s -w '\n%{http_code}' -X POST "$BASE_URL/query" \
-        -H "Content-Type: application/json" \
-        -H "x-correlation-id: duck-test-corr-1" \
-        -d "$(cat <<EOF
+    raw=$(post_api /query "$(cat <<EOF
 {"sql":"SELECT 'corr' AS label",$(s3_fields)}
 EOF
-)")
+)" -H "x-correlation-id: duck-test-corr-1")
     check_ok "x-correlation-id header accepted" "$raw" > /dev/null
 
     # invalid SQL → 500
@@ -252,6 +256,7 @@ suite_execute() {
     raw=$(post_execute "$(cat <<EOF
 {
   "sql": "CREATE TABLE _test AS SELECT * FROM (VALUES (1,'Alice'),(2,'Bob')) t(id,name);",
+  "allowed_statement_types": ["CREATE"],
   $(s3_fields),
   "variables": {}
 }
@@ -302,6 +307,7 @@ suite_parquet() {
     raw=$(post_execute "$(cat <<EOF
 {
   "sql": "COPY (SELECT id,name,amount FROM (VALUES (1,'Alice',99.5),(2,'Bob',150.0),(3,'Carol',42.75),(4,'Dave',200.0)) t(id,name,amount)) TO '$s3_path' (FORMAT PARQUET);",
+  "allowed_statement_types": ["COPY"],
   $(s3_fields),
   "variables": {}
 }
@@ -356,7 +362,8 @@ suite_http() {
     # Verify httpfs loads without depending on external URLs
     raw=$(post_execute "$(cat <<EOF
 {
-  "sql": "LOAD httpfs; SELECT 1 AS httpfs_loaded;",
+  "setup_sql": "LOAD httpfs;",
+  "sql": "SELECT 1 AS httpfs_loaded",
   $(s3_fields),
   "variables": {}
 }
@@ -371,6 +378,79 @@ EOF
 )")
     body=$(check_ok "S3 settings applied to session" "$raw")
     vinfo "s3_endpoint: $(echo "$body" | jq -r '.rows[0].endpoint')"
+}
+
+# Expect a refusal: HTTP status $3 and a message containing $4
+check_refused() {
+    local label="$1" raw="$2" want_status="$3" want_text="$4"
+    local body status message
+    body=$(body_of "$raw"); status=$(status_of "$raw")
+    message=$(echo "$body" | jq -r '.message // empty' 2>/dev/null)
+    if [[ "$status" -eq "$want_status" && "$message" == *"$want_text"* ]]; then
+        pass "$label"
+        vinfo "$message"
+    else
+        fail "$label  (HTTP $status, expected $want_status with \"$want_text\")"
+        info "$message"
+    fi
+}
+
+suite_lockdown() {
+    section "lockdown  (request SQL is confined)"
+
+    local raw
+    raw=$(post_query "$(cat <<EOF
+{"sql":"SELECT * FROM read_text('/etc/hostname')",$(s3_fields)}
+EOF
+)")
+    check_refused "local files are not readable" "$raw" 500 "disabled by configuration"
+
+    raw=$(post_query "$(cat <<EOF
+{"sql":"SELECT * FROM read_text('http://169.254.169.254/latest/meta-data')",$(s3_fields)}
+EOF
+)")
+    check_refused "other URLs are not reachable" "$raw" 500 "disabled by configuration"
+
+    raw=$(post_query "$(cat <<EOF
+{"sql":"SELECT * FROM read_text('s3://latest/meta-data?s3_endpoint=169.254.169.254&s3_use_ssl=false')",$(s3_fields)}
+EOF
+)")
+    check_refused "S3 paths cannot name another endpoint" "$raw" 500 "403"
+
+    raw=$(post_query "$(cat <<EOF
+{"sql":"SELECT 1; SELECT 2",$(s3_fields)}
+EOF
+)")
+    check_refused "one statement per request" "$raw" 400 "exactly one"
+
+    raw=$(post_query "$(cat <<EOF
+{"sql":"CREATE SECRET s (TYPE s3, ENDPOINT 'elsewhere.example:9000')","allowed_statement_types":["CREATE"],$(s3_fields)}
+EOF
+)")
+    check_refused "no secret, even with CREATE allowed" "$raw" 400 "CREATE SECRET"
+
+    raw=$(post_query "$(cat <<EOF
+{"sql":"SET s3_endpoint = 'elsewhere.example:9000'","allowed_statement_types":["SET"],$(s3_fields)}
+EOF
+)")
+    check_refused "S3 settings are locked" "$raw" 500 "locked"
+
+    raw=$(post_execute "$(cat <<EOF
+{"sql":"SELECT 1","output_s3_path":"/tmp/out.csv",$(s3_fields)}
+EOF
+)")
+    check_refused "results go to s3:// only" "$raw" 400 "s3://"
+
+    if [[ -n "$TOKEN" ]]; then
+        local code
+        code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE_URL/query" \
+            -H "Content-Type: application/json" -d "{\"sql\":\"SELECT 1\",$(s3_fields)}")
+        if [[ "$code" == "401" ]]; then
+            pass "a request without the token → 401"
+        else
+            fail "a request without the token → HTTP $code (expected 401)"
+        fi
+    fi
 }
 
 suite_validate() {
@@ -413,8 +493,9 @@ ${BOLD}Suites:${RESET}
   execute    /execute endpoint — fire-and-forget (firehose/athena modes)
   parquet    Parquet round-trip via S3 (requires aws CLI)
   http       httpfs extension loads + S3 settings verified
+  lockdown   Request SQL cannot reach local files, other URLs, settings or secrets
   validate   Download and print the latest result file from S3
-  all        Run every suite above (init → health → query → execute → parquet → http → validate)
+  all        Run every suite above (init → health → query → execute → parquet → http → lockdown → validate)
 
 ${BOLD}Options:${RESET}
   --url URL              floci-duck server URL        [default: $BASE_URL]
@@ -424,6 +505,7 @@ ${BOLD}Options:${RESET}
   --s3-access-key KEY    S3 access key                [default: $S3_ACCESS_KEY]
   --s3-secret-key KEY    S3 secret key                [default: $S3_SECRET_KEY]
   --bucket BUCKET        S3 bucket name               [default: $BUCKET]
+  --token TOKEN          Bearer token (FLOCI_DUCK_TOKEN on the server)
   -v, --verbose          Print full response bodies
   -h, --help             Show this help
 
@@ -447,9 +529,10 @@ while [[ $# -gt 0 ]]; do
         --s3-access-key)    S3_ACCESS_KEY="$2";    shift 2 ;;
         --s3-secret-key)    S3_SECRET_KEY="$2";    shift 2 ;;
         --bucket)           BUCKET="$2";           shift 2 ;;
+        --token)            TOKEN="$2";            shift 2 ;;
         -v|--verbose)       VERBOSE=true;          shift   ;;
         -h|--help)          usage; exit 0          ;;
-        init|health|query|execute|parquet|http|validate|all)
+        init|health|query|execute|parquet|http|lockdown|validate|all)
                             SUITES+=("$1"); shift ;;
         *) echo "Unknown argument: $1"; usage; exit 1 ;;
     esac
@@ -468,8 +551,9 @@ run_suite() {
         execute)  suite_execute  ;;
         parquet)  suite_parquet  ;;
         http)     suite_http     ;;
+        lockdown) suite_lockdown ;;
         validate) suite_validate ;;
-        all)      suite_init; suite_health; suite_query; suite_execute; suite_parquet; suite_http; suite_validate ;;
+        all)      suite_init; suite_health; suite_query; suite_execute; suite_parquet; suite_http; suite_lockdown; suite_validate ;;
     esac
 }
 

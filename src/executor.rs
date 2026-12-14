@@ -1,4 +1,6 @@
+use crate::egress::{Allowed, Egress};
 use crate::models::{ArrowIpc, ArrowIpcBatch, Column, ExecuteRequest, QueryRequest, QueryResult};
+use crate::session::{Prepared, Refused, Session};
 use duckdb::Connection;
 use duckdb::arrow::array::{
     Array as ArrowArray, BinaryArray, BooleanArray, Decimal128Array, FixedSizeBinaryArray,
@@ -6,8 +8,7 @@ use duckdb::arrow::array::{
     LargeBinaryArray, LargeListArray, LargeStringArray, ListArray, MapArray, StringArray,
     StructArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
-use duckdb::arrow::datatypes::DataType;
-use duckdb::arrow::record_batch::RecordBatch;
+use duckdb::arrow::datatypes::{DataType, Schema};
 use duckdb::arrow::util::display::{ArrayFormatter, FormatOptions};
 use duckdb::core::{DataChunkHandle, Inserter, LogicalTypeId};
 use duckdb::types::DuckString;
@@ -16,7 +17,7 @@ use duckdb::vtab::arrow::WritableVector;
 use std::env;
 use std::ffi::CStr;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use tracing::info;
+use tracing::{debug, info};
 use zetasketch_rs::{Aggregator, HyperLogLogPlusPlus};
 
 struct FlociByteLength;
@@ -1571,7 +1572,14 @@ struct Database {
     connection: Connection,
     // Declared after `connection` so the fields drop in order: the connection is disconnected
     // before the database is closed.
-    _database: RawDatabase,
+    database: RawDatabase,
+}
+
+impl Database {
+    /// A session on this database for a request's statements; it must be dropped first.
+    fn session(&self) -> anyhow::Result<Session> {
+        Session::connect(self.database.0)
+    }
 }
 
 struct RawDatabase(duckdb::ffi::duckdb_database);
@@ -1591,16 +1599,10 @@ impl std::ops::Deref for Database {
 }
 
 fn open_conn() -> anyhow::Result<Database> {
-    let database = unsafe {
-        let mut handle: duckdb::ffi::duckdb_database = std::ptr::null_mut();
-        if duckdb::ffi::duckdb_open(std::ptr::null(), &mut handle) != duckdb::ffi::DuckDBSuccess {
-            anyhow::bail!("could not open the in-memory DuckDB database");
-        }
-        handle
-    };
+    let database = open_database()?;
     let conn = Database {
         connection: unsafe { Connection::open_from_raw(database) }?,
-        _database: RawDatabase(database),
+        database: RawDatabase(database),
     };
     register_sidecar_functions(database)?;
     // BigQuery's JSON_EXTRACT_ARRAY returns an unnestable array of JSON values.
@@ -1637,6 +1639,190 @@ fn open_conn() -> anyhow::Result<Database> {
     Ok(conn)
 }
 
+/// Opens an in-memory database that cannot store a secret on disk. A persistent secret outlives
+/// the request that creates it and would apply to every later request; with persistent secrets off,
+/// the secret manager also never reads the secret directory, which the lockdown would deny.
+fn open_database() -> anyhow::Result<duckdb::ffi::duckdb_database> {
+    open_database_with(&[])
+}
+
+/// Opens an in-memory database as `open_database` does, with `settings` applied when it opens.
+fn open_database_with(settings: &[(&CStr, &CStr)]) -> anyhow::Result<duckdb::ffi::duckdb_database> {
+    use duckdb::ffi;
+
+    // SAFETY: the configuration is created here, owned by `OwnedHandle` and destroyed once when it
+    // drops; every name and value passed to DuckDB is a NUL-terminated `CStr` that outlives the
+    // call, and the error string DuckDB allocates is read once and freed with `duckdb_free`.
+    unsafe {
+        let mut config: ffi::duckdb_config = std::ptr::null_mut();
+        if ffi::duckdb_create_config(&mut config) != ffi::DuckDBSuccess {
+            anyhow::bail!("could not create the DuckDB configuration");
+        }
+        let config = OwnedHandle::new(config, ffi::duckdb_destroy_config);
+        if ffi::duckdb_set_config(
+            config.handle,
+            c"allow_persistent_secrets".as_ptr(),
+            c"false".as_ptr(),
+        ) != ffi::DuckDBSuccess
+        {
+            anyhow::bail!("could not turn off persistent secrets");
+        }
+        for (name, value) in settings {
+            if ffi::duckdb_set_config(config.handle, name.as_ptr(), value.as_ptr())
+                != ffi::DuckDBSuccess
+            {
+                anyhow::bail!("could not set {}", name.to_string_lossy());
+            }
+        }
+        let mut handle: ffi::duckdb_database = std::ptr::null_mut();
+        let mut error: *mut std::ffi::c_char = std::ptr::null_mut();
+        if ffi::duckdb_open_ext(std::ptr::null(), &mut handle, config.handle, &mut error)
+            != ffi::DuckDBSuccess
+        {
+            let message = if error.is_null() {
+                String::new()
+            } else {
+                let message = CStr::from_ptr(error).to_string_lossy().into_owned();
+                ffi::duckdb_free(error.cast());
+                message
+            };
+            anyhow::bail!("could not open the in-memory DuckDB database: {message}");
+        }
+        Ok(handle)
+    }
+}
+
+/// Loads the extensions a query may need once the session is locked down, when nothing can be
+/// installed or loaded any more. `icu` holds the time zone functions DuckDB would otherwise load on
+/// first use; without a copy on disk (the preflight could not install it) only the queries that
+/// call them fail.
+fn load_extensions(session: &Session) {
+    if let Err(e) = session.execute_batch("LOAD icu;") {
+        debug!("icu is not loaded: {}", e);
+    }
+}
+
+/// Refuses a request whose SQL is more than one statement, before any of it runs. Extracting
+/// statements expands a PRAGMA, and IMPORT DATABASE becomes one that reads schema.sql and load.sql
+/// from the directory it names, so the count is taken on a database that can reach nothing.
+fn check_single_statements(statements: &[&str]) -> anyhow::Result<()> {
+    let database = RawDatabase(open_database_with(&[
+        (c"enable_external_access", c"false"),
+        (c"autoload_known_extensions", c"false"),
+        (c"autoinstall_known_extensions", c"false"),
+        (c"lock_configuration", c"true"),
+    ])?);
+    // Declared after `database`, so it disconnects before the database closes.
+    let session = Session::connect(database.0)?;
+    for sql in statements {
+        session.single_statement(sql)?;
+    }
+    Ok(())
+}
+
+/// Refuses what a request asks for that needs no database to judge, before any of its SQL runs.
+fn check_request(allowed_prefixes: &[String], output_s3_path: Option<&str>) -> anyhow::Result<()> {
+    // DuckDB reads an empty entry as the working directory, which opens every relative path.
+    if allowed_prefixes
+        .iter()
+        .any(|prefix| prefix.trim().is_empty())
+    {
+        return Err(Refused("allowed_prefixes must not hold an empty entry".to_string()).into());
+    }
+    output_s3_path.map_or(Ok(()), check_output_path)
+}
+
+fn check_output_path(output_path: &str) -> anyhow::Result<()> {
+    if !output_path.starts_with("s3://") {
+        return Err(Refused("output_s3_path must be an s3:// path".to_string()).into());
+    }
+    Ok(())
+}
+
+/// The hosts a locked request may connect to: its S3 endpoint (with the bucket subdomains of
+/// virtual-hosted requests) and the hosts of its `http://` and `https://` `allowed_prefixes`.
+fn reachable(s3_endpoint: &str, use_ssl: bool, url_style: &str, prefixes: &[String]) -> Allowed {
+    let mut allowed = Allowed::default();
+    let authority = endpoint_of(s3_endpoint).split('/').next().unwrap_or("");
+    let port = if use_ssl { 443 } else { 80 };
+    if url_style == "path" {
+        allowed.host(authority, port);
+    } else {
+        allowed.host_and_subdomains(authority, port);
+    }
+    for prefix in prefixes {
+        allowed.url(prefix);
+    }
+    allowed
+}
+
+/// Whether a configuration `setup_sql` locked itself leaves no URL reachable: external access off,
+/// and nothing but local paths allowed.
+const LOCKED_WITHOUT_URLS: &str = "SELECT NOT current_setting('enable_external_access') \
+     AND len(list_filter(current_setting('allowed_directories') || current_setting('allowed_paths'), \
+     path -> NOT starts_with(path, '/'))) = 0";
+
+/// Confines the request's own SQL once the trusted setup has run: files and URLs only under
+/// `s3://` and `allowed_prefixes`, HTTP only to the hosts `reachable` allows, through a proxy (see
+/// `egress`), no extension installed or loaded, and no setting changed, so S3 traffic keeps the
+/// endpoint and credentials the request was given. The settings are global, and each request has a
+/// database of its own. The proxy must outlive the request's statements.
+fn lock_down(
+    session: &Session,
+    allowed_prefixes: &[String],
+    reachable: Allowed,
+) -> anyhow::Result<Option<Egress>> {
+    if session.query_bool("SELECT current_setting('lock_configuration')")? {
+        // setup_sql locked the configuration itself, as floci-gcp's does. The proxy cannot be set
+        // any more, so the configuration is kept only if it leaves no URL to reach.
+        if session.query_bool(LOCKED_WITHOUT_URLS)? {
+            return Ok(None);
+        }
+        return Err(Refused(
+            "setup_sql locked the configuration with URLs or external access left open".to_string(),
+        )
+        .into());
+    }
+    // Without httpfs nothing makes an HTTP request, and once locked nothing can load it.
+    let egress = if session.query_bool(HTTPFS_LOADED)? {
+        let egress = Egress::start(reachable)?;
+        session.execute_batch(&format!(
+            "SET http_proxy = '{}'; SET http_keep_alive = false;",
+            egress.address()
+        ))?;
+        Some(egress)
+    } else {
+        None
+    };
+    let directories = std::iter::once("s3://")
+        .chain(allowed_prefixes.iter().map(String::as_str))
+        .map(|prefix| format!("'{}'", escape_sql(prefix)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    session.execute_batch(&format!(
+        "SET allowed_directories = [{directories}];
+         SET enable_external_access = false;
+         SET lock_configuration = true;"
+    ))?;
+    Ok(egress)
+}
+
+const HTTPFS_LOADED: &str =
+    "SELECT count(*) > 0 FROM duckdb_extensions() WHERE extension_name = 'httpfs' AND loaded";
+
+/// The `COPY` that writes the result of `sql` to `output_path` as CSV. `sql` must be one statement
+/// and the path an `s3://` one; the query sits on lines of its own, so a trailing line comment
+/// cannot reach the `TO` clause, and the caller runs the result only as a single COPY.
+fn copy_to_s3(session: &Session, sql: &str, output_path: &str) -> anyhow::Result<String> {
+    check_output_path(output_path)?;
+    session.single_statement(sql)?;
+    Ok(format!(
+        "COPY (\n{}\n) TO '{}' (FORMAT CSV, HEADER)",
+        sql,
+        escape_sql(output_path)
+    ))
+}
+
 /// Called once at startup to ensure extensions used by queries are installed on disk.
 /// Installing them serially avoids concurrent requests racing to auto-install the same extension.
 pub fn preflight() -> anyhow::Result<()> {
@@ -1647,9 +1833,9 @@ pub fn preflight() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Loads httpfs and configures S3 credentials on an open connection.
+/// Loads httpfs and configures S3 credentials on the request's session.
 fn setup_s3(
-    conn: &Connection,
+    conn: &Session,
     s3_endpoint: &str,
     s3_region: &str,
     access_key: &str,
@@ -1659,10 +1845,7 @@ fn setup_s3(
 ) -> anyhow::Result<()> {
     conn.execute_batch("LOAD httpfs;")?;
 
-    let endpoint = s3_endpoint
-        .trim_end_matches('/')
-        .trim_start_matches("https://")
-        .trim_start_matches("http://");
+    let endpoint = endpoint_of(s3_endpoint);
 
     info!(
         "Configuring S3: endpoint={}, region={}",
@@ -1684,6 +1867,14 @@ fn setup_s3(
     ))?;
 
     Ok(())
+}
+
+/// The S3 endpoint as DuckDB's `s3_endpoint` setting takes it: no scheme, no trailing slash.
+fn endpoint_of(s3_endpoint: &str) -> &str {
+    s3_endpoint
+        .trim_end_matches('/')
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
 }
 
 fn resolve_s3_params(
@@ -1727,7 +1918,14 @@ fn resolve_s3_params(
 
 /// Fire-and-forget executor used by Athena/Firehose.
 pub fn execute_query(req: ExecuteRequest) -> anyhow::Result<()> {
+    check_request(&req.allowed_prefixes, req.output_s3_path.as_deref())?;
+    let variables = req.variables.clone().unwrap_or_default();
+    let sql = apply_variables(&req.sql, &variables);
+
+    // Refused before setup_sql runs: a request's SQL is one statement.
+    check_single_statements(&[&sql])?;
     let conn = open_conn()?;
+    let session = conn.session()?;
 
     let (region, access_key, secret_key, use_ssl, url_style) = resolve_s3_params(
         &req.s3_endpoint,
@@ -1739,7 +1937,7 @@ pub fn execute_query(req: ExecuteRequest) -> anyhow::Result<()> {
     );
 
     setup_s3(
-        &conn,
+        &session,
         &req.s3_endpoint,
         &region,
         &access_key,
@@ -1747,29 +1945,33 @@ pub fn execute_query(req: ExecuteRequest) -> anyhow::Result<()> {
         use_ssl,
         &url_style,
     )?;
-
-    let variables = req.variables.unwrap_or_default();
+    load_extensions(&session);
 
     if let Some(setup) = &req.setup_sql {
         if !setup.trim().is_empty() {
             info!("Executing setup SQL");
             let setup_sql = apply_variables(setup, &variables);
-            conn.execute_batch(&setup_sql)?;
+            session.execute_batch(&setup_sql)?;
         }
     }
 
-    let sql = apply_variables(&req.sql, &variables);
+    let reach = reachable(&req.s3_endpoint, use_ssl, &url_style, &req.allowed_prefixes);
+    let _egress = lock_down(&session, &req.allowed_prefixes, reach)?;
 
-    let final_sql = if let Some(output_path) = &req.output_s3_path {
+    if let Some(output_path) = &req.output_s3_path {
         info!("Athena mode detected. Output path: {}", output_path);
-        format!("COPY ({}) TO '{}' (FORMAT CSV, HEADER);", sql, output_path)
+        let copy = copy_to_s3(&session, &sql, output_path)?;
+        info!("Executing final SQL: {}", copy);
+        session
+            .prepare_allowed(&copy, &["COPY".to_string()])?
+            .execute()?;
     } else {
         info!("Firehose mode detected. Running raw SQL.");
-        sql
-    };
-
-    info!("Executing final SQL: {}", final_sql);
-    conn.execute_batch(&final_sql)?;
+        info!("Executing final SQL: {}", sql);
+        session
+            .prepare_allowed(&sql, &req.allowed_statement_types)?
+            .execute()?;
+    }
 
     Ok(())
 }
@@ -1789,7 +1991,20 @@ pub struct QueryOutput {
 /// without the borrow conflict that arises when calling `column_names()` on a
 /// `Rows`-borrowed statement.
 pub fn execute_query_returning(req: QueryRequest) -> anyhow::Result<QueryOutput> {
+    check_request(&req.allowed_prefixes, None)?;
+    let followup_sql = req
+        .followup_sql
+        .as_deref()
+        .filter(|sql| !sql.trim().is_empty());
+
+    // Refused before setup_sql runs: a request's SQL is one statement, and so is its follow-up.
+    // Their types are checked as each runs, since only then do they bind.
+    let statements: Vec<&str> = std::iter::once(req.sql.as_str())
+        .chain(followup_sql)
+        .collect();
+    check_single_statements(&statements)?;
     let conn = open_conn()?;
+    let session = conn.session()?;
 
     let (region, access_key, secret_key, use_ssl, url_style) = resolve_s3_params(
         &req.s3_endpoint,
@@ -1801,7 +2016,7 @@ pub fn execute_query_returning(req: QueryRequest) -> anyhow::Result<QueryOutput>
     );
 
     setup_s3(
-        &conn,
+        &session,
         &req.s3_endpoint,
         &region,
         &access_key,
@@ -1809,31 +2024,36 @@ pub fn execute_query_returning(req: QueryRequest) -> anyhow::Result<QueryOutput>
         use_ssl,
         &url_style,
     )?;
+    load_extensions(&session);
 
     if let Some(setup) = &req.setup_sql {
         if !setup.trim().is_empty() {
             info!("Executing setup SQL");
-            conn.execute_batch(setup)?;
+            session.execute_batch(setup)?;
         }
     }
 
+    let reach = reachable(&req.s3_endpoint, use_ssl, &url_style, &req.allowed_prefixes);
+    let _egress = lock_down(&session, &req.allowed_prefixes, reach)?;
+
+    let allowed = &req.allowed_statement_types;
     info!("Executing query SQL: {}", req.sql);
     let (columns, rows, arrow) = if req.arrow_ipc {
-        let (columns, arrow) = run_statement_arrow(&conn, &req.sql)?;
+        let (columns, arrow) = run_statement_arrow(&session, &req.sql, allowed)?;
         (columns, Vec::new(), Some(arrow))
     } else {
-        let (columns, rows) = run_statement(&conn, &req.sql, req.typed_values)?;
+        let (columns, rows) = run_statement(&session, &req.sql, allowed, req.typed_values)?;
         (columns, rows, None)
     };
     info!("Query returned {} rows", rows.len());
 
-    let followup = match &req.followup_sql {
-        Some(sql) if !sql.trim().is_empty() => {
+    let followup = match followup_sql {
+        Some(sql) => {
             info!("Executing follow-up SQL: {}", sql);
-            let (columns, rows) = run_statement(&conn, sql, req.typed_values)?;
+            let (columns, rows) = run_statement(&session, sql, allowed, req.typed_values)?;
             Some(QueryResult { columns, rows })
         }
-        _ => None,
+        None => None,
     };
 
     Ok(QueryOutput {
@@ -1844,16 +2064,20 @@ pub fn execute_query_returning(req: QueryRequest) -> anyhow::Result<QueryOutput>
     })
 }
 
-/// Runs one statement and returns its result as Arrow IPC messages instead of JSON rows.
-fn run_statement_arrow(conn: &Connection, sql: &str) -> anyhow::Result<(Vec<Column>, ArrowIpc)> {
+/// Runs one statement of a type `allowed` names and returns its result as Arrow IPC messages
+/// instead of JSON rows.
+fn run_statement_arrow(
+    session: &Session,
+    sql: &str,
+    allowed: &[String],
+) -> anyhow::Result<(Vec<Column>, ArrowIpc)> {
     use arrow_ipc::writer::{
         CompressionContext, DictionaryTracker, IpcDataGenerator, IpcWriteOptions, write_message,
     };
 
-    let mut stmt = conn.prepare(sql)?;
-    let batches: Vec<RecordBatch> = stmt.query_arrow([])?.collect();
-    let schema = stmt.schema();
-    let columns = with_described_types(conn, sql, result_columns(&stmt));
+    let statement = session.prepare_allowed(sql, allowed)?;
+    let (schema, batches) = statement.query_arrow()?;
+    let columns = with_described_types(session, sql, result_columns(&statement, &schema));
 
     let generator = IpcDataGenerator::default();
     let options = IpcWriteOptions::default();
@@ -1893,15 +2117,16 @@ fn run_statement_arrow(conn: &Connection, sql: &str) -> anyhow::Result<(Vec<Colu
 
 type Rows = Vec<serde_json::Map<String, serde_json::Value>>;
 
-/// Runs one statement and returns its result columns and rows.
+/// Runs one statement of a type `allowed` names and returns its result columns and rows.
 fn run_statement(
-    conn: &Connection,
+    session: &Session,
     sql: &str,
+    allowed: &[String],
     typed_values: bool,
 ) -> anyhow::Result<(Vec<Column>, Rows)> {
-    let mut stmt = conn.prepare(sql)?;
-    let batches: Vec<RecordBatch> = stmt.query_arrow([])?.collect();
-    let columns = with_described_types(conn, sql, result_columns(&stmt));
+    let statement = session.prepare_allowed(sql, allowed)?;
+    let (schema, batches) = statement.query_arrow()?;
+    let columns = with_described_types(session, sql, result_columns(&statement, &schema));
 
     let mut rows = Vec::new();
     for batch in &batches {
@@ -1934,15 +2159,22 @@ fn run_statement(
  * aliases such as `JSON` into `VARCHAR`). `DESCRIBE` only binds the query, so this costs no
  * execution; statements it cannot describe (DML, DDL) keep the Arrow-derived names.
  */
-fn with_described_types(conn: &Connection, sql: &str, columns: Vec<Column>) -> Vec<Column> {
+fn with_described_types(session: &Session, sql: &str, columns: Vec<Column>) -> Vec<Column> {
     let described: Option<Vec<(String, String)>> = (|| {
-        let mut stmt = conn.prepare(&format!("DESCRIBE {}", sql)).ok()?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })
+        let (_, batches) = session
+            .prepare_allowed(&format!("DESCRIBE {}", sql), &["SELECT".to_string()])
+            .ok()?
+            .query_arrow()
             .ok()?;
-        rows.collect::<Result<Vec<_>, _>>().ok()
+        let mut described = Vec::new();
+        for batch in &batches {
+            let names = batch.column(0).as_any().downcast_ref::<StringArray>()?;
+            let types = batch.column(1).as_any().downcast_ref::<StringArray>()?;
+            for row in 0..batch.num_rows() {
+                described.push((names.value(row).to_string(), types.value(row).to_string()));
+            }
+        }
+        Some(described)
     })();
     match described {
         Some(described) if described.len() == columns.len() => columns
@@ -1957,15 +2189,14 @@ fn with_described_types(conn: &Connection, sql: &str, columns: Vec<Column>) -> V
     }
 }
 
-fn result_columns(stmt: &duckdb::Statement<'_>) -> Vec<Column> {
-    let schema = stmt.schema();
+fn result_columns(statement: &Prepared, schema: &Schema) -> Vec<Column> {
     schema
         .fields()
         .iter()
         .enumerate()
         .map(|(idx, field)| Column {
             name: field.name().clone(),
-            type_name: column_type_sql(field.data_type(), stmt.column_logical_type(idx).id()),
+            type_name: column_type_sql(field.data_type(), statement.column_type_id(idx)),
         })
         .collect()
 }
@@ -2391,29 +2622,21 @@ fn arrow_value_to_json(array: &dyn ArrowArray, idx: usize) -> serde_json::Value 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::egress::testing::Origin;
+    use duckdb::arrow::record_batch::RecordBatch;
 
     #[test]
     fn test_athena_mode_sql_wrap() {
-        let req = ExecuteRequest {
-            sql: "SELECT * FROM table".to_string(),
-            s3_endpoint: "http://floci:9000".to_string(),
-            s3_region: Some("us-east-1".to_string()),
-            s3_access_key: None,
-            s3_secret_key: None,
-            s3_use_ssl: None,
-            s3_url_style: None,
-            output_s3_path: Some("s3://bucket/output.csv".to_string()),
-            setup_sql: None,
-            variables: None,
-        };
-
-        let variables = req.variables.clone().unwrap_or_default();
-        let sql = apply_variables(&req.sql, &variables);
-        let output_path = req.output_s3_path.as_ref().unwrap();
-        let final_sql = format!("COPY ({}) TO '{}' (FORMAT CSV, HEADER);", sql, output_path);
+        let conn = open_conn().unwrap();
+        let session = conn.session().unwrap();
         assert_eq!(
-            final_sql,
-            "COPY (SELECT * FROM table) TO 's3://bucket/output.csv' (FORMAT CSV, HEADER);"
+            copy_to_s3(
+                &session,
+                "SELECT * FROM t -- note",
+                "s3://bucket/o'utput.csv"
+            )
+            .unwrap(),
+            "COPY (\nSELECT * FROM t -- note\n) TO 's3://bucket/o''utput.csv' (FORMAT CSV, HEADER)"
         );
     }
 
@@ -3005,12 +3228,17 @@ mod tests {
         assert_eq!(greeting, serde_json::Value::String("hello".to_string()));
     }
 
+    fn select_only() -> Vec<String> {
+        vec!["SELECT".to_string()]
+    }
+
     fn run(sql: &str, typed_values: bool) -> QueryOutput {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("SET TimeZone = 'UTC';").unwrap();
-        let mut stmt = conn.prepare(sql).unwrap();
-        let batches: Vec<RecordBatch> = stmt.query_arrow([]).unwrap().collect();
-        let columns = result_columns(&stmt);
+        let conn = open_conn().unwrap();
+        let session = conn.session().unwrap();
+        session.execute_batch("SET TimeZone = 'UTC';").unwrap();
+        let statement = session.prepare_allowed(sql, &select_only()).unwrap();
+        let (schema, batches) = statement.query_arrow().unwrap();
+        let columns = result_columns(&statement, &schema);
         let mut rows = Vec::new();
         for batch in &batches {
             for row in 0..batch.num_rows() {
@@ -3066,20 +3294,28 @@ mod tests {
 
     #[test]
     fn test_described_types_keep_type_aliases() {
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = open_conn().unwrap();
+        let session = conn.session().unwrap();
         let sql = "SELECT '{\"a\": 1}'::JSON AS j, 1::HUGEINT AS h, 'x' AS s";
-        let mut stmt = conn.prepare(sql).unwrap();
-        let _: Vec<RecordBatch> = stmt.query_arrow([]).unwrap().collect();
-        let columns = with_described_types(&conn, sql, result_columns(&stmt));
+        let statement = session.prepare_allowed(sql, &select_only()).unwrap();
+        let (schema, _) = statement.query_arrow().unwrap();
+        let columns = with_described_types(&session, sql, result_columns(&statement, &schema));
         let types: Vec<&str> = columns.iter().map(|c| c.type_name.as_str()).collect();
         assert_eq!(types, vec!["JSON", "HUGEINT", "VARCHAR"]);
 
         // DML cannot be described; the Arrow-derived names remain.
-        conn.execute_batch("CREATE TABLE t (x INTEGER);").unwrap();
-        let mut insert = conn.prepare("INSERT INTO t VALUES (1)").unwrap();
-        let _: Vec<RecordBatch> = insert.query_arrow([]).unwrap().collect();
-        let columns =
-            with_described_types(&conn, "INSERT INTO t VALUES (1)", result_columns(&insert));
+        session
+            .execute_batch("CREATE TABLE t (x INTEGER);")
+            .unwrap();
+        let insert = session
+            .prepare_allowed("INSERT INTO t VALUES (1)", &["INSERT".to_string()])
+            .unwrap();
+        let (schema, _) = insert.query_arrow().unwrap();
+        let columns = with_described_types(
+            &session,
+            "INSERT INTO t VALUES (1)",
+            result_columns(&insert, &schema),
+        );
         assert_eq!(columns[0].type_name, "BIGINT");
     }
 
@@ -3155,17 +3391,26 @@ mod tests {
 
     #[test]
     fn test_followup_sees_the_changes_of_the_first_statement() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE t AS SELECT * FROM (VALUES (1, 'a'), (2, 'b')) v(id, name);",
+        let conn = open_conn().unwrap();
+        let session = conn.session().unwrap();
+        session
+            .execute_batch(
+                "CREATE TABLE t AS SELECT * FROM (VALUES (1, 'a'), (2, 'b')) v(id, name);",
+            )
+            .unwrap();
+        let allowed = vec!["UPDATE".to_string(), "SELECT".to_string()];
+        let (columns, rows) = run_statement(
+            &session,
+            "UPDATE t SET name = 'x' WHERE id = 2",
+            &allowed,
+            true,
         )
         .unwrap();
-        let (columns, rows) =
-            run_statement(&conn, "UPDATE t SET name = 'x' WHERE id = 2", true).unwrap();
         assert_eq!(columns[0].name, "Count");
         assert_eq!(rows[0]["Count"], serde_json::json!(1));
 
-        let (columns, rows) = run_statement(&conn, "SELECT * FROM t ORDER BY id", true).unwrap();
+        let (columns, rows) =
+            run_statement(&session, "SELECT * FROM t ORDER BY id", &allowed, true).unwrap();
         assert_eq!(columns.len(), 2);
         assert_eq!(rows[1]["name"], serde_json::json!("x"));
     }
@@ -3173,12 +3418,14 @@ mod tests {
     #[test]
     fn test_arrow_ipc_messages_round_trip() {
         use duckdb::arrow::datatypes::DataType as DT;
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("SET TimeZone = 'UTC';").unwrap();
+        let conn = open_conn().unwrap();
+        let session = conn.session().unwrap();
+        session.execute_batch("SET TimeZone = 'UTC';").unwrap();
         let (columns, arrow) = run_statement_arrow(
-            &conn,
+            &session,
             "SELECT * FROM (VALUES (1::BIGINT, 'a', TIMESTAMPTZ '2024-01-02 03:04:05+00'), \
              (2, 'b', NULL)) v(id, name, ts)",
+            &select_only(),
         )
         .unwrap();
         assert_eq!(columns.len(), 3);
@@ -3216,6 +3463,627 @@ mod tests {
             }
         }
         out
+    }
+
+    /// A session locked down as a request's is, after `setup` ran in its trusted phase.
+    struct Locked {
+        _egress: Option<Egress>,
+        session: Session,
+        // Declared after `session`, so the session is closed before its database.
+        _conn: Database,
+    }
+
+    fn locked(setup: &str) -> Locked {
+        let conn = open_conn().unwrap();
+        let session = conn.session().unwrap();
+        session.execute_batch(setup).unwrap();
+        Locked {
+            _egress: lock_down(&session, &[], Allowed::default()).unwrap(),
+            session,
+            _conn: conn,
+        }
+    }
+
+    fn types(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    /// Runs `sql` as a request statement of the `allowed` types and returns its error.
+    fn failure(locked: &Locked, sql: &str, allowed: &[&str]) -> anyhow::Error {
+        match locked.session.prepare_allowed(sql, &types(allowed)) {
+            Ok(statement) => statement.execute().expect_err(sql),
+            Err(error) => error,
+        }
+    }
+
+    fn refused(locked: &Locked, sql: &str, allowed: &[&str]) -> String {
+        let error = failure(locked, sql, allowed);
+        assert!(
+            error.downcast_ref::<Refused>().is_some(),
+            "{sql} was not refused: {error}"
+        );
+        error.to_string()
+    }
+
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("floci-duck-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_lockdown_denies_local_files() {
+        let dir = scratch_dir("lockdown-files");
+        let file = dir.join("secret.csv");
+        std::fs::write(&file, "secret\n1\n").unwrap();
+        let path = file.to_str().unwrap();
+        let locked = locked("");
+
+        for sql in [
+            format!("SELECT * FROM read_text('{path}')"),
+            format!("SELECT * FROM '{path}'"),
+            format!("SELECT * FROM glob('{}/*')", dir.to_str().unwrap()),
+        ] {
+            let error = failure(&locked, &sql, &["SELECT"]).to_string();
+            assert!(
+                error.contains("disabled by configuration"),
+                "{sql}: {error}"
+            );
+        }
+        let error = failure(
+            &locked,
+            &format!("COPY (SELECT 1) TO '{}/out.csv'", dir.to_str().unwrap()),
+            &["COPY"],
+        )
+        .to_string();
+        assert!(error.contains("disabled by configuration"), "{error}");
+        assert!(!dir.join("out.csv").exists());
+        // ATTACH never gets as far as the file system check.
+        assert_eq!(
+            refused(&locked, &format!("ATTACH '{path}.db' AS db"), &["ATTACH"]),
+            "ATTACH statements are not allowed in this request"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_lockdown_denies_urls_extensions_and_settings() {
+        let locked = locked("");
+        for sql in [
+            "SELECT * FROM read_text('https://example.com/data.csv')",
+            "SELECT * FROM read_csv('http://169.254.169.254/latest/meta-data')",
+        ] {
+            let error = failure(&locked, sql, &["SELECT"]).to_string();
+            assert!(error.contains("disabled"), "{sql}: {error}");
+        }
+        for sql in ["INSTALL spatial", "LOAD spatial"] {
+            let error = failure(&locked, sql, &["LOAD"]).to_string();
+            assert!(error.contains("disabled"), "{sql}: {error}");
+        }
+        for sql in [
+            "SET enable_external_access = true",
+            "SET s3_endpoint = 'elsewhere.example:9000'",
+            "RESET lock_configuration",
+        ] {
+            let error = failure(&locked, sql, &["SET"]).to_string();
+            assert!(
+                error.contains("configuration has been locked"),
+                "{sql}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_only_one_statement_of_an_allowed_type_runs() {
+        let locked = locked("CREATE TABLE t (a INTEGER);");
+        assert!(refused(&locked, "SELECT 1; SELECT 2", &["SELECT"]).contains("exactly one"));
+        assert!(refused(&locked, "-- nothing", &["SELECT"]).contains("got 0"));
+        // A refused statement never runs: the INSERT before the SELECT is not executed either.
+        refused(
+            &locked,
+            "INSERT INTO t VALUES (1); SELECT 1",
+            &["SELECT", "INSERT"],
+        );
+        for (sql, kind) in [
+            ("CREATE TABLE u (a INTEGER)", "CREATE"),
+            ("ATTACH ':memory:' AS other", "ATTACH"),
+            ("INSERT INTO t VALUES (1)", "INSERT"),
+            ("SET search_path = 'main'", "SET"),
+            ("LOAD icu", "LOAD"),
+            ("COPY (SELECT 1) TO 's3://bucket/key.csv'", "COPY"),
+            ("EXPLAIN SELECT 1", "EXPLAIN"),
+            ("CALL pragma_version()", "CALL"),
+        ] {
+            let message = refused(&locked, sql, &["SELECT"]);
+            assert_eq!(
+                message,
+                format!("{kind} statements are not allowed in this request")
+            );
+        }
+        let rows = locked
+            .session
+            .prepare_allowed("SELECT count(*) AS n FROM t", &types(&["select"]))
+            .unwrap()
+            .query_arrow()
+            .unwrap()
+            .1;
+        assert_eq!(
+            arrow_value_to_json(rows[0].column(0).as_ref(), 0),
+            serde_json::json!(0)
+        );
+    }
+
+    #[test]
+    fn test_merge_into_is_named_although_the_c_api_has_no_type_for_it() {
+        let locked = locked("CREATE TABLE t (a INTEGER); CREATE TABLE s (a INTEGER);");
+        let merge = "MERGE INTO t USING s ON t.a = s.a WHEN MATCHED THEN DELETE";
+        assert_eq!(
+            refused(&locked, merge, &["SELECT"]),
+            "MERGE_INTO statements are not allowed in this request"
+        );
+        locked
+            .session
+            .prepare_allowed(&format!("-- comment\n{merge}"), &types(&["MERGE_INTO"]))
+            .unwrap()
+            .execute()
+            .unwrap();
+        // DuckDB skips an empty statement in front of it.
+        locked
+            .session
+            .prepare_allowed(&format!("; {merge}"), &types(&["MERGE_INTO"]))
+            .unwrap()
+            .execute()
+            .unwrap();
+        // The other statement the C API leaves untyped is not taken for a MERGE.
+        assert_eq!(
+            refused(&locked, "/* MERGE */ UPDATE EXTENSIONS", &["MERGE_INTO"]),
+            "INVALID statements are not allowed in this request"
+        );
+    }
+
+    #[test]
+    fn test_statements_that_run_unchecked_sql_are_never_allowed() {
+        let locked =
+            locked("CREATE TABLE t AS SELECT * FROM range(3) r(a); PREPARE wipe AS DELETE FROM t;");
+        let rows = || {
+            let (_, batches) = locked
+                .session
+                .prepare_allowed("SELECT count(*) FROM t", &types(&["SELECT"]))
+                .unwrap()
+                .query_arrow()
+                .unwrap();
+            let column = batches[0].column(0);
+            column
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0)
+        };
+        for (sql, kind) in [
+            ("ATTACH ':memory:' AS other", "ATTACH"),
+            ("EXECUTE wipe", "EXECUTE"),
+            ("EXPLAIN ANALYZE DELETE FROM t", "EXPLAIN ANALYZE"),
+            ("EXPLAIN ANALYSE DELETE FROM t", "EXPLAIN ANALYZE"),
+            ("EXPLAIN (ANALYZE) DELETE FROM t", "EXPLAIN ANALYZE"),
+            (
+                "/* c */ EXPLAIN -- c\n ANALYZE DELETE FROM t",
+                "EXPLAIN ANALYZE",
+            ),
+        ] {
+            assert_eq!(
+                refused(&locked, sql, &["ATTACH", "EXECUTE", "EXPLAIN"]),
+                format!("{kind} statements are not allowed in this request"),
+                "{sql}"
+            );
+        }
+        // A plain EXPLAIN only plans its statement.
+        locked
+            .session
+            .prepare_allowed("EXPLAIN DELETE FROM t", &types(&["EXPLAIN"]))
+            .unwrap()
+            .query_arrow()
+            .unwrap();
+        assert_eq!(rows(), 3);
+    }
+
+    #[test]
+    fn test_a_setup_that_locks_the_configuration_itself_keeps_it_without_urls() {
+        // floci-gcp ends its own setup this way: no file or URL left reachable.
+        let conn = open_conn().unwrap();
+        let session = conn.session().unwrap();
+        session
+            .execute_batch(
+                "CREATE TABLE t AS SELECT 1 AS a; \
+                 SET enable_external_access = false; SET lock_configuration = true;",
+            )
+            .unwrap();
+        assert!(
+            lock_down(&session, &[], Allowed::default())
+                .unwrap()
+                .is_none()
+        );
+        session
+            .prepare_allowed("SELECT * FROM t", &types(&["SELECT"]))
+            .unwrap()
+            .execute()
+            .unwrap();
+        let error = session
+            .prepare_allowed("DELETE FROM t", &types(&["SELECT"]))
+            .err()
+            .unwrap();
+        assert!(error.downcast_ref::<Refused>().is_some(), "{error}");
+
+        // One that leaves external access on gets no further.
+        let conn = open_conn().unwrap();
+        let session = conn.session().unwrap();
+        session
+            .execute_batch("SET lock_configuration = true;")
+            .unwrap();
+        let error = lock_down(&session, &[], Allowed::default()).err().unwrap();
+        assert!(error.downcast_ref::<Refused>().is_some(), "{error}");
+    }
+
+    #[test]
+    fn test_statements_bind_against_the_state_setup_left() {
+        let locked = locked(
+            "CREATE TEMP TABLE scratch AS SELECT 1 AS a;
+             CREATE TEMP MACRO twice(x) AS x * 2;
+             CREATE SCHEMA staged;
+             CREATE TABLE staged.rows AS SELECT 2 AS b;
+             SET search_path = 'staged';",
+        );
+        let (_, batches) = locked
+            .session
+            .prepare_allowed(
+                "SELECT twice(a) + b AS v FROM scratch, rows",
+                &types(&["SELECT"]),
+            )
+            .unwrap()
+            .query_arrow()
+            .unwrap();
+        assert_eq!(
+            arrow_value_to_json(batches[0].column(0).as_ref(), 0),
+            serde_json::json!(4)
+        );
+    }
+
+    #[test]
+    fn test_persistent_secrets_cannot_be_created() {
+        let conn = open_conn().unwrap();
+        let session = conn.session().unwrap();
+        let error = session
+            .execute_batch("CREATE PERSISTENT SECRET kept (TYPE s3, KEY_ID 'k', SECRET 's')")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ersistent secrets are disabled"), "{error}");
+    }
+
+    #[test]
+    fn test_requests_are_checked_before_their_sql_runs() {
+        // An empty entry in allowed_directories admits every path relative to the working
+        // directory, which is `/` in the image.
+        for prefixes in [types(&[""]), types(&["http://staging:8080/files/", " "])] {
+            let error = check_request(&prefixes, None).unwrap_err();
+            assert!(error.downcast_ref::<Refused>().is_some(), "{prefixes:?}");
+        }
+        let error = check_request(&[], Some("/tmp/out.csv")).unwrap_err();
+        assert!(error.downcast_ref::<Refused>().is_some(), "{error}");
+        check_request(
+            &types(&["http://staging:8080/files/"]),
+            Some("s3://b/o.csv"),
+        )
+        .unwrap();
+        let error = failure(
+            &locked(""),
+            "SELECT * FROM read_text('etc/hostname')",
+            &["SELECT"],
+        );
+        assert!(
+            error.to_string().contains("disabled by configuration"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_copy_to_s3_takes_one_query_and_an_s3_path() {
+        let conn = open_conn().unwrap();
+        let session = conn.session().unwrap();
+        let _egress = lock_down(&session, &[], Allowed::default()).unwrap();
+        let refusal = copy_to_s3(&session, "SELECT 1", "/tmp/out.csv").unwrap_err();
+        assert!(refusal.downcast_ref::<Refused>().is_some());
+        let refusal = copy_to_s3(&session, "SELECT 1; SELECT 2", "s3://b/o.csv").unwrap_err();
+        assert!(refusal.downcast_ref::<Refused>().is_some());
+        // A query that closes the parenthesis itself does not parse on its own.
+        assert!(
+            copy_to_s3(
+                &session,
+                "SELECT 1) TO 's3://b/elsewhere.csv' (FORMAT CSV) --",
+                "s3://b/o.csv"
+            )
+            .is_err()
+        );
+        // Only one COPY runs, whatever the query holds.
+        let copy = copy_to_s3(&session, "SELECT 1 AS a", "s3://b/o.csv").unwrap();
+        assert!(session.prepare_allowed(&copy, &types(&["COPY"])).is_ok());
+    }
+
+    /// Installs and loads httpfs in the trusted phase, or returns false without network access.
+    fn httpfs(session: &Session) -> bool {
+        match session.execute_batch("INSTALL httpfs; LOAD httpfs;") {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("skipped, httpfs is not available: {error}");
+                false
+            }
+        }
+    }
+
+    #[test]
+    fn test_lockdown_keeps_s3_and_the_listed_prefixes() {
+        let other = Origin::start(None);
+        let origin = Origin::start(Some(format!("http://127.0.0.1:{}/stolen", other.port)));
+        let conn = open_conn().unwrap();
+        let session = conn.session().unwrap();
+        if !httpfs(&session) {
+            return;
+        }
+        let endpoint = format!("http://127.0.0.1:{}", origin.port);
+        session
+            .execute_batch(&format!(
+                "SET s3_endpoint = '{}'; SET s3_use_ssl = false; SET s3_url_style = 'path'; \
+                 SET s3_access_key_id = 'k'; SET s3_secret_access_key = 's'; SET http_retries = 0;",
+                endpoint_of(&endpoint)
+            ))
+            .unwrap();
+        let prefixes = vec![format!("{endpoint}/staging/")];
+        let reach = reachable(&endpoint, false, "path", &prefixes);
+        let _egress = lock_down(&session, &prefixes, reach).unwrap();
+        let text = |sql: &str| -> anyhow::Result<String> {
+            let (_, batches) = session
+                .prepare_allowed(sql, &types(&["SELECT"]))?
+                .query_arrow()?;
+            let column = batches[0].column(0);
+            Ok(column
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0)
+                .to_string())
+        };
+
+        // The S3 endpoint and the listed prefix are reached, through the proxy.
+        assert_eq!(
+            text("SELECT content FROM read_text('s3://bucket/data.csv')").unwrap(),
+            crate::egress::testing::BODY
+        );
+        assert_eq!(
+            text(&format!(
+                "SELECT content FROM read_text('{endpoint}/staging/data.csv')"
+            ))
+            .unwrap(),
+            crate::egress::testing::BODY
+        );
+        session
+            .prepare_allowed(
+                "COPY (SELECT 1) TO 's3://bucket/out.csv'",
+                &types(&["COPY"]),
+            )
+            .unwrap()
+            .execute()
+            .unwrap();
+        assert!(
+            origin
+                .requests()
+                .iter()
+                .any(|head| head.contains("/bucket/out.csv"))
+        );
+
+        // An S3 path naming another endpoint in its query string, and a redirect away from the
+        // listed prefix, never reach the other host.
+        let other_endpoint = format!("127.0.0.1:{}", other.port);
+        for sql in [
+            format!(
+                "SELECT content FROM read_text('s3://latest/meta-data?s3_endpoint={other_endpoint}')"
+            ),
+            format!(
+                "SELECT content FROM read_text('s3://bucket/**?s3_endpoint={other_endpoint}&s3_url_style=path')"
+            ),
+            format!("SELECT content FROM read_text('{endpoint}/staging/redirect')"),
+        ] {
+            assert!(text(&sql).is_err(), "{sql}");
+        }
+        assert!(other.requests().is_empty(), "{:?}", other.requests());
+
+        // The proxy setting is locked with the rest.
+        let error = session
+            .prepare_allowed("SET http_proxy = ''", &types(&["SET"]))
+            .unwrap()
+            .execute()
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("configuration has been locked"),
+            "{error}"
+        );
+
+        // Another path of the same host is outside the listed prefix.
+        let error = text(&format!(
+            "SELECT content FROM read_text('{endpoint}/other.csv')"
+        ))
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("disabled by configuration"),
+            "{error}"
+        );
+
+        // A secret would point s3:// at another endpoint: refused even where CREATE is allowed.
+        let create = types(&["SELECT", "CREATE"]);
+        for sql in [
+            "CREATE SECRET s (TYPE s3, KEY_ID 'k', SECRET 's', ENDPOINT 'elsewhere.example:9')",
+            "CREATE TEMPORARY SECRET s (TYPE s3, ENDPOINT 'elsewhere.example:9')",
+            "CREATE OR REPLACE SECRET s (TYPE s3, ENDPOINT 'elsewhere.example:9')",
+            "CREATE SECRET IF NOT EXISTS s (TYPE http, BEARER_TOKEN 't')",
+        ] {
+            let error = session.prepare_allowed(sql, &create).err().unwrap();
+            assert!(error.downcast_ref::<Refused>().is_some(), "{sql}: {error}");
+            assert_eq!(
+                error.to_string(),
+                "CREATE SECRET statements are not allowed in this request"
+            );
+        }
+        for sql in [
+            "CREATE TABLE t AS SELECT 1 AS a",
+            "CREATE TEMP TABLE u (a INTEGER)",
+            "CREATE VIEW v AS SELECT 1 AS a",
+            "CREATE MACRO m(x) AS x + 1",
+            "CREATE SCHEMA s",
+            "CREATE TYPE mood AS ENUM ('ok')",
+            "CREATE SEQUENCE q",
+            "CREATE INDEX i ON t (a)",
+        ] {
+            session
+                .prepare_allowed(sql, &create)
+                .unwrap()
+                .execute()
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn test_statement_count_check_reads_no_file() {
+        // Extracting statements expands a PRAGMA, and IMPORT DATABASE becomes one that reads
+        // schema.sql and load.sql from the directory it names.
+        let dir = scratch_dir("import-precheck");
+        std::fs::write(dir.join("schema.sql"), "floci_canary_marker oops;").unwrap();
+        std::fs::write(dir.join("load.sql"), "").unwrap();
+        let sql = format!("IMPORT DATABASE '{}'", dir.to_str().unwrap());
+        let check = |error: anyhow::Error| {
+            let error = format!("{error:#}");
+            assert!(!error.contains("floci_canary_marker"), "{error}");
+            assert!(error.contains("disabled by configuration"), "{error}");
+        };
+        check(
+            execute_query_returning(QueryRequest {
+                sql: sql.clone(),
+                s3_endpoint: "http://127.0.0.1:9".to_string(),
+                s3_region: None,
+                s3_access_key: None,
+                s3_secret_key: None,
+                s3_use_ssl: None,
+                s3_url_style: None,
+                setup_sql: None,
+                typed_values: true,
+                followup_sql: None,
+                arrow_ipc: false,
+                allowed_statement_types: types(&["SELECT"]),
+                allowed_prefixes: Vec::new(),
+            })
+            .err()
+            .unwrap(),
+        );
+        check(
+            execute_query(ExecuteRequest {
+                sql,
+                s3_endpoint: "http://127.0.0.1:9".to_string(),
+                s3_region: None,
+                s3_access_key: None,
+                s3_secret_key: None,
+                s3_use_ssl: None,
+                s3_url_style: None,
+                output_s3_path: None,
+                setup_sql: None,
+                variables: None,
+                allowed_statement_types: types(&["SELECT"]),
+                allowed_prefixes: Vec::new(),
+            })
+            .err()
+            .unwrap(),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_requests_run_setup_before_the_lockdown() {
+        if let Err(error) = preflight() {
+            eprintln!("skipped, httpfs is not available: {error}");
+            return;
+        }
+        let request = |sql: &str, setup: &str, allowed: &[&str]| QueryRequest {
+            sql: sql.to_string(),
+            s3_endpoint: "http://127.0.0.1:9".to_string(),
+            s3_region: None,
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_use_ssl: None,
+            s3_url_style: None,
+            setup_sql: Some(setup.to_string()),
+            typed_values: true,
+            followup_sql: Some("SELECT count(*) AS n FROM t".to_string()),
+            arrow_ipc: false,
+            allowed_statement_types: types(allowed),
+            allowed_prefixes: Vec::new(),
+        };
+        let output = execute_query_returning(request(
+            "DELETE FROM t WHERE x = 0",
+            "CREATE TABLE t AS SELECT * FROM range(3) r(x);",
+            &["DELETE", "SELECT"],
+        ))
+        .unwrap();
+        assert_eq!(output.followup.unwrap().rows[0]["n"], serde_json::json!(2));
+
+        let error = execute_query_returning(request(
+            "SET lock_configuration = false",
+            "CREATE TABLE t AS SELECT 1 AS x;",
+            &["SELECT"],
+        ))
+        .err()
+        .unwrap();
+        assert!(error.downcast_ref::<Refused>().is_some(), "{error}");
+        // The follow-up is held to the same types as the query.
+        let mut followup = request("SELECT 1", "CREATE TABLE t AS SELECT 1 AS x;", &["SELECT"]);
+        followup.followup_sql = Some("DELETE FROM t".to_string());
+        let error = execute_query_returning(followup).err().unwrap();
+        assert!(error.downcast_ref::<Refused>().is_some(), "{error}");
+
+        // A setup that locks the configuration itself, as floci-gcp's does, keeps its own lock.
+        let output = execute_query_returning(request(
+            "SELECT x FROM t",
+            "CREATE TABLE t AS SELECT 1 AS x; SET enable_external_access = false; \
+             SET lock_configuration = true;",
+            &["SELECT"],
+        ))
+        .unwrap();
+        assert_eq!(output.rows[0]["x"], serde_json::json!(1));
+
+        // Refusals that need no binding come before setup_sql, which here would fail otherwise.
+        let failing_setup = "SELECT * FROM missing_table;";
+        let mut several = vec![
+            request("SELECT 1; SELECT 2", failing_setup, &["SELECT"]),
+            request("SELECT 1", failing_setup, &["SELECT"]),
+            request("SELECT 1", failing_setup, &["SELECT"]),
+        ];
+        several[1].followup_sql = Some("SELECT 1; SELECT 2".to_string());
+        several[2].allowed_prefixes = types(&[""]);
+        for request in several {
+            let error = execute_query_returning(request).err().unwrap();
+            assert!(error.downcast_ref::<Refused>().is_some(), "{error}");
+        }
+        let error = execute_query(ExecuteRequest {
+            sql: "SELECT 1".to_string(),
+            s3_endpoint: "http://127.0.0.1:9".to_string(),
+            s3_region: None,
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_use_ssl: None,
+            s3_url_style: None,
+            output_s3_path: Some("/tmp/out.csv".to_string()),
+            setup_sql: Some(failing_setup.to_string()),
+            variables: None,
+            allowed_statement_types: types(&["SELECT"]),
+            allowed_prefixes: Vec::new(),
+        })
+        .err()
+        .unwrap();
+        assert!(error.downcast_ref::<Refused>().is_some(), "{error}");
     }
 
     #[test]
