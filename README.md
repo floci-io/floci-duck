@@ -59,6 +59,58 @@ INFO floci_duck: Starting floci-duck sidecar on 0.0.0.0:3000
 If the preflight fails (for example, there is no network on first boot), a warning is logged and
 `httpfs` is installed on the first request that needs S3 access.
 
+### What a request's SQL can reach
+
+Every request runs in a fresh in-memory database, in two phases:
+
+1. **Trusted phase.** The request's S3 settings, `LOAD httpfs` and `LOAD icu`, then `setup_sql`,
+   which may do anything DuckDB allows: install and load extensions, attach catalogs, create
+   secrets, read local files.
+2. **Locked phase.** Before `sql` and `followup_sql` run, the database is locked down:
+   - files and URLs are reachable only under `s3://` and the request's `allowed_prefixes`;
+   - HTTP goes only to the host of the S3 endpoint and the hosts of the `http://` and `https://`
+     entries of `allowed_prefixes`. The request's traffic goes through a proxy inside floci-duck
+     that connects to those hosts alone, so neither an `s3://` path that names another endpoint in
+     its query string (`?s3_endpoint=...`, which httpfs honours) nor a redirect can take it
+     elsewhere;
+   - no extension can be installed or loaded, so a query has only what the trusted phase loaded;
+   - no setting can change, so S3 reads and writes keep the endpoint and credentials of the request;
+   - each of `sql` and `followup_sql` must be exactly one statement of a type
+     `allowed_statement_types` names (`SELECT` alone by default). A `CREATE SECRET` is refused even
+     when `CREATE` is allowed, since a secret could send `s3://` traffic elsewhere, and `ATTACH`,
+     `EXECUTE` and `EXPLAIN ANALYZE` are refused whatever the list says: the first adds a catalog or
+     database of the statement's choosing (attach what a request needs in `setup_sql`), and the
+     other two run a statement whose type was never checked.
+
+Secrets are never persisted to disk. A request that fails these checks gets HTTP `400`; a statement
+DuckDB fails to run gets `500`. An empty `allowed_prefixes` entry, an `output_s3_path` that is not
+`s3://`, and a `sql` or `followup_sql` of more than one statement are refused before `setup_sql`
+runs. A statement's type is checked once it binds, just before it runs, so a `followup_sql` of a
+type the request does not allow is refused after `sql` has run.
+
+A `setup_sql` that locks the configuration itself, as floci-gcp's does, keeps its own settings, since
+the proxy can no longer be set: the request is refused unless that configuration leaves external
+access off and allows nothing but local paths, so no URL can be reached at all.
+
+The API is meant for a trusted service in front of it, such as Floci or floci-gcp. Everything in a
+request other than the text of `sql` and `followup_sql` decides what that text may do: `setup_sql`,
+the `variables` substituted into it, the S3 settings, `allowed_statement_types` and
+`allowed_prefixes` must come from the caller itself, never from the caller's users.
+`allowed_prefixes` are matched as text and DuckDB does not resolve `..` in a URL, so list only
+prefixes whose whole host the queries may reach. An empty entry would admit every path relative to
+the working directory, so it is refused.
+
+floci-duck removes `NO_PROXY` and `no_proxy` from its environment at startup: DuckDB's HTTP client
+would otherwise connect to the hosts they name directly, around the proxy.
+
+### API token
+
+When `FLOCI_DUCK_TOKEN` is set, `/query` and `/execute` require `Authorization: Bearer <token>` and
+answer `401` without it; `/health` stays open. When it is not set, the API is open to anyone who can
+reach the port, and a warning is logged at startup. When it is set but empty, or not UTF-8,
+floci-duck refuses to start rather than leave the API open. Set it once the client sends the token:
+until then the client's requests are answered `401`.
+
 ---
 
 ## SQL compatibility helpers
@@ -120,9 +172,11 @@ Executes a SQL query and returns the result rows as a JSON array. Useful for rea
 | `s3_secret_key` | String (Optional) | S3 secret access key. |
 | `s3_use_ssl` | Boolean (Optional) | Use SSL. Auto-detected from the endpoint scheme if omitted. |
 | `s3_url_style` | String (Optional) | `path` or `vhost`. Default: `path`. |
-| `setup_sql` | String (Optional) | SQL executed before the main query — use it to create views, temp tables, or load extensions. |
+| `setup_sql` | String (Optional) | Trusted SQL executed before the lockdown and the main query: use it to create views, temp tables, attach catalogs or load extensions. |
 | `typed_values` | Boolean (Optional) | Encode row values losslessly (see below). Default: `false`. |
-| `followup_sql` | String (Optional) | A second statement run after `sql` in the same session; its result is returned as `followup` (`{ "columns": [...], "rows": [...] }`). Useful to read a table a DML statement just changed. |
+| `followup_sql` | String (Optional) | A second statement run after `sql` in the same session; its result is returned as `followup` (`{ "columns": [...], "rows": [...] }`). Useful to read a table a DML statement just changed. Held to `allowed_statement_types` like `sql`. |
+| `allowed_statement_types` | String array (Optional) | The statement types `sql` and `followup_sql` may be, by DuckDB's names: `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE_INTO`, `COPY`, `CREATE`, `EXPLAIN`, ... Default: `["SELECT"]`. |
+| `allowed_prefixes` | String array (Optional) | Path or URL prefixes the statements may read and write besides `s3://`, e.g. `http://staging:8080/files/`; an `http://` or `https://` prefix also lets the request connect to its host. An empty entry is refused. |
 | `arrow_ipc` | Boolean (Optional) | Return the `sql` result as Arrow IPC instead of JSON rows: `arrow.schema` is a base64 encapsulated IPC schema message and each `arrow.batches[i].data` a base64 encapsulated record batch message (with its `row_count`). `rows` is empty. |
 
 #### Response Body
@@ -147,6 +201,7 @@ Executes a SQL query and returns the result rows as a JSON array. Useful for rea
 present even when the query returns no rows.
 
 On error, `status` is `"error"` and `message` contains the details. The `columns` and `rows` fields are omitted on error.
+The HTTP status is `400` for a request refused before its SQL ran and `500` for a statement that failed.
 
 #### Value encoding
 
@@ -195,8 +250,8 @@ Use `setup_sql` to define a view or register a data source before the main query
 
 Executes a SQL statement with no row output (fire-and-forget). Supports two modes:
 
-- **Firehose mode** — runs any SQL directly (DDL, DML, COPY, etc.)
-- **Athena mode** — wraps the SQL in a `COPY … TO … FORMAT CSV` and writes results to S3
+- **Firehose mode** — runs one statement of the types `allowed_statement_types` names (DDL, DML, COPY, etc.)
+- **Athena mode** — wraps the query in a `COPY … TO … FORMAT CSV` and writes results to S3; `sql` must be one query and `output_s3_path` an `s3://` path
 
 #### Request Body
 
@@ -212,7 +267,10 @@ Executes a SQL statement with no row output (fire-and-forget). Supports two mode
 | `s3_use_ssl` | Boolean (Optional) | Use SSL. Auto-detected from the endpoint scheme if omitted. |
 | `s3_url_style` | String (Optional) | `path` or `vhost`. Default: `path`. |
 | `output_s3_path` | String (Optional) | If provided, enables **Athena Mode** — results are exported to this S3 path as CSV. |
+| `setup_sql` | String (Optional) | Trusted SQL executed before the lockdown and the main statement. |
 | `variables` | Map (Optional) | Key-value pairs substituted into the SQL as `{{key}}` placeholders. |
+| `allowed_statement_types` | String array (Optional) | The statement types `sql` may be in Firehose mode, by DuckDB's names. Default: `["SELECT"]`. |
+| `allowed_prefixes` | String array (Optional) | Path or URL prefixes the statements may read and write besides `s3://`. An empty entry is refused. |
 
 #### Response Body
 
@@ -220,14 +278,16 @@ Executes a SQL statement with no row output (fire-and-forget). Supports two mode
 { "status": "success" }
 ```
 
-On error, `status` is `"error"` and `message` contains the details.
+On error, `status` is `"error"` and `message` contains the details, with HTTP `400` for a request
+refused before its SQL ran and `500` for a statement that failed.
 
 #### Example: Firehose Mode (Direct SQL)
 
 ```json
 {
   "sql": "CREATE TABLE users AS SELECT * FROM read_csv_auto('s3://bucket/data.csv');",
-  "s3_endpoint": "http://floci:4566"
+  "s3_endpoint": "http://floci:4566",
+  "allowed_statement_types": ["CREATE"]
 }
 ```
 
@@ -260,6 +320,7 @@ On error, `status` is `"error"` and `message` contains the details.
 | :--- | :--- | :--- |
 | `FLOCI_DUCK_PORT` | `3000` | Port the server listens on. |
 | `FLOCI_DUCK_LOG` | `info` | Log level (`error`, `warn`, `info`, `debug`, `trace`). |
+| `FLOCI_DUCK_TOKEN` | _(unset)_ | Bearer token `/query` and `/execute` require. Unset leaves them open; set but empty stops startup (see [API token](#api-token)). |
 | `FLOCI_DUCK_EXT_DIR` | _(DuckDB default)_ | Override the DuckDB extension directory (useful in Docker to persist extensions across restarts). |
 | `FLOCI_DUCK_S3_REGION` | `us-east-1` | Default S3 region. |
 | `FLOCI_DUCK_S3_ACCESS_KEY` | `flociadmin` | Default S3 access key ID. |

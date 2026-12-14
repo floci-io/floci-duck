@@ -14,6 +14,18 @@ pub struct ExecuteRequest {
     pub setup_sql: Option<String>,
     #[allow(dead_code)]
     pub variables: Option<HashMap<String, String>>,
+    /// The statement types `sql` may be, by DuckDB's names; `SELECT` alone when absent. With
+    /// `output_s3_path`, `sql` is the query of a COPY and this list does not apply.
+    #[serde(default = "select_only")]
+    pub allowed_statement_types: Vec<String>,
+    /// Path prefixes the statements may read and write besides `s3://`; none may be empty.
+    #[serde(default)]
+    pub allowed_prefixes: Vec<String>,
+}
+
+/// Every caller that does not say otherwise may run queries only.
+fn select_only() -> Vec<String> {
+    vec!["SELECT".to_string()]
 }
 
 #[derive(Serialize)]
@@ -46,6 +58,13 @@ pub struct QueryRequest {
     /// When true, the `sql` result is also returned as Arrow IPC messages in `arrow`.
     #[serde(default)]
     pub arrow_ipc: bool,
+    /// The statement types `sql` and `followup_sql` may be, by DuckDB's names; `SELECT` alone
+    /// when absent.
+    #[serde(default = "select_only")]
+    pub allowed_statement_types: Vec<String>,
+    /// Path prefixes the statements may read and write besides `s3://`; none may be empty.
+    #[serde(default)]
+    pub allowed_prefixes: Vec<String>,
 }
 
 /// A result as Arrow IPC: one encapsulated schema message and one encapsulated record batch

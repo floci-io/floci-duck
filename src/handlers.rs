@@ -1,5 +1,6 @@
 use crate::executor::{execute_query, execute_query_returning};
 use crate::models::{ExecuteRequest, ExecuteResponse, QueryRequest, QueryResponse};
+use crate::session::Refused;
 use axum::{
     Json,
     http::{HeaderMap, StatusCode},
@@ -43,7 +44,7 @@ pub async fn handle_execute(
             Ok(Err(e)) => {
                 error!("Query execution failed: {:?}", e);
                 (
-                    StatusCode::INTERNAL_SERVER_ERROR,
+                    failure_status(&e),
                     Json(ExecuteResponse {
                         status: "error".to_string(),
                         message: Some(e.to_string()),
@@ -106,7 +107,7 @@ pub async fn handle_query(
             Ok(Err(e)) => {
                 error!("Query execution failed: {:?}", e);
                 (
-                    StatusCode::INTERNAL_SERVER_ERROR,
+                    failure_status(&e),
                     Json(QueryResponse {
                         status: "error".to_string(),
                         columns: None,
@@ -135,4 +136,13 @@ pub async fn handle_query(
     }
     .instrument(span)
     .await
+}
+
+/// 400 for a request refused before its SQL ran, 500 for a statement DuckDB failed to run.
+fn failure_status(error: &anyhow::Error) -> StatusCode {
+    if error.downcast_ref::<Refused>().is_some() {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
 }
