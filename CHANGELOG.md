@@ -1,3 +1,15 @@
+# [1.0.0](https://github.com/floci-io/floci-duck/compare/0.4.3...1.0.0) (2026-12-14)
+
+
+* feat!: confine the SQL each request runs ([#17](https://github.com/floci-io/floci-duck/issues/17)) ([72298cb](https://github.com/floci-io/floci-duck/commit/72298cb49ca05a8e59891c47a1ca5ba921608058))
+
+
+### BREAKING CHANGES
+
+* sql and followup_sql must each be one statement, and only SELECT runs unless the request lists other types in allowed_statement_types (INSERT, UPDATE, DELETE, MERGE_INTO, COPY, EXPLAIN, ...). Reads outside s3:// need allowed_prefixes. Athena mode takes an s3:// output_s3_path only.
+
+Signed-off-by: Priamo <pgermosen@gmail.com>
+
 ## [0.4.3](https://github.com/floci-io/floci-duck/compare/0.4.2...0.4.3) (2026-11-24)
 
 
