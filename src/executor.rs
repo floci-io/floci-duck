@@ -967,7 +967,7 @@ fn zoned_timestamp_aliases_in(statements: &[&str]) -> Vec<String> {
 }
 
 /// Casts between `TIMESTAMP WITH TIME ZONE` and one of its aliases: both hold the same instant, so
-/// the values and their validity are copied as they are. DuckDB hands the input over flattened.
+/// the values and their validity are copied as they are.
 unsafe extern "C" fn zoned_timestamp_copy_cast(
     _info: duckdb::ffi::duckdb_function_info,
     count: duckdb::ffi::idx_t,
@@ -977,15 +977,27 @@ unsafe extern "C" fn zoned_timestamp_copy_cast(
     use duckdb::ffi;
 
     let count = count as usize;
+    let words = count.div_ceil(64);
+    // SAFETY: DuckDB calls a cast registered through the C API with the input flattened
+    // (`CAPICastFunction` in its `cast_function-c.cpp`) and with a result vector that has room for
+    // `count` values. Each then holds `count` 64-bit values, and a validity mask that is present
+    // holds a bit for each of them, in 64-bit words. A flat input without a mask has no NULL. The
+    // output's mask is then not taken to be absent or all valid: if it has one, as a vector that
+    // is used again may, every row in it is set valid.
     unsafe {
         let source = ffi::duckdb_vector_get_data(input).cast::<i64>();
         let target = ffi::duckdb_vector_get_data(output).cast::<i64>();
         std::ptr::copy_nonoverlapping(source, target, count);
         let validity = ffi::duckdb_vector_get_validity(input);
-        if !validity.is_null() {
+        if validity.is_null() {
+            let target = ffi::duckdb_vector_get_validity(output);
+            if !target.is_null() {
+                std::slice::from_raw_parts_mut(target, words).fill(u64::MAX);
+            }
+        } else {
             ffi::duckdb_vector_ensure_validity_writable(output);
             let target = ffi::duckdb_vector_get_validity(output);
-            std::ptr::copy_nonoverlapping(validity, target, count.div_ceil(64));
+            std::ptr::copy_nonoverlapping(validity, target, words);
         }
     }
     true
@@ -4947,6 +4959,59 @@ mod tests {
                 expected,
                 "{expression}"
             );
+        }
+    }
+
+    #[test]
+    fn test_zoned_timestamp_cast_sets_an_output_mask_that_exists_valid() {
+        use duckdb::ffi;
+
+        const COUNT: usize = 100;
+        // SAFETY: both chunks are created here with one TIMESTAMP WITH TIME ZONE column and room
+        // for a standard vector, more than COUNT rows, and are destroyed once below; the cast is
+        // called as DuckDB calls it, with flat vectors, and does not read its info argument.
+        unsafe {
+            let mut logical_type =
+                ffi::duckdb_create_logical_type(ffi::DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP_TZ);
+            let mut types = [logical_type];
+            let mut input_chunk = ffi::duckdb_create_data_chunk(types.as_mut_ptr(), 1);
+            let mut output_chunk = ffi::duckdb_create_data_chunk(types.as_mut_ptr(), 1);
+            ffi::duckdb_destroy_logical_type(&mut logical_type);
+            let input = ffi::duckdb_data_chunk_get_vector(input_chunk, 0);
+            let output = ffi::duckdb_data_chunk_get_vector(output_chunk, 0);
+
+            let values: Vec<i64> = (0..COUNT as i64).collect();
+            std::ptr::copy_nonoverlapping(
+                values.as_ptr(),
+                ffi::duckdb_vector_get_data(input).cast::<i64>(),
+                COUNT,
+            );
+            assert!(ffi::duckdb_vector_get_validity(input).is_null());
+            // The output held NULLs before, as a vector that is used again may.
+            ffi::duckdb_vector_ensure_validity_writable(output);
+            let mask = ffi::duckdb_vector_get_validity(output);
+            for row in [0, 63, 64, 99] {
+                ffi::duckdb_validity_set_row_invalid(mask, row);
+            }
+
+            assert!(zoned_timestamp_copy_cast(
+                std::ptr::null_mut(),
+                COUNT as ffi::idx_t,
+                input,
+                output,
+            ));
+            let mask = ffi::duckdb_vector_get_validity(output);
+            for row in 0..COUNT as ffi::idx_t {
+                assert!(ffi::duckdb_validity_row_is_valid(mask, row), "row {row}");
+            }
+            let copied = std::slice::from_raw_parts(
+                ffi::duckdb_vector_get_data(output).cast::<i64>(),
+                COUNT,
+            );
+            assert_eq!(copied, values);
+
+            ffi::duckdb_destroy_data_chunk(&mut input_chunk);
+            ffi::duckdb_destroy_data_chunk(&mut output_chunk);
         }
     }
 
