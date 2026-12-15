@@ -1,3 +1,10 @@
+# [1.1.0](https://github.com/floci-io/floci-duck/compare/1.0.0...1.1.0) (2026-12-15)
+
+
+### Features
+
+* **query:** add per-zone aliases of TIMESTAMP WITH TIME ZONE ([#16](https://github.com/floci-io/floci-duck/issues/16)) ([0b1bdb3](https://github.com/floci-io/floci-duck/commit/0b1bdb3b3569a8f6f267f50a64a85b9539af866d))
+
 # [1.0.0](https://github.com/floci-io/floci-duck/compare/0.4.3...1.0.0) (2026-12-14)
 
 
