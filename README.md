@@ -145,6 +145,77 @@ SELECT
   floci_to_json_string({'at': TIMESTAMPTZ '2024-01-02 03:04:05+00'});
 ```
 
+### Zoned timestamp types
+
+DuckDB's `TIMESTAMP WITH TIME ZONE` holds an instant and no zone, so a value cannot say which zone
+it is meant to be shown in. For SQL translated from an engine whose values do keep their zone
+(Trino's `timestamp with time zone`), the zone can travel in the type instead. A type name of the
+form `tstz_<zone>` is an alias of `TIMESTAMP WITH TIME ZONE` for that zone:
+
+```sql
+WITH events AS (
+  SELECT CAST(TIMESTAMPTZ '2026-12-02 20:00:00+00' AS tstz_Asia_sTokyo) AS at
+)
+SELECT max(at) AS latest FROM events;
+-- columns: [{"name": "latest", "type": "tstz_Asia_sTokyo"}]
+```
+
+The value is the same instant, stored and encoded exactly as the base type. Only the type name
+differs, and the caller reads the zone back from it. `<zone>` is the zone name with ASCII letters
+and digits kept as they are and every other character escaped:
+
+| In the zone name | In the type name |
+| :--- | :--- |
+| `_` | `__` |
+| `/` | `_s` |
+| `-` | `_m` |
+| `+` | `_p` |
+| `:` | `_c` |
+| any other byte | `_x` and two hex digits, e.g. `_x2e` for `.` |
+
+So `Asia/Tokyo` is `tstz_Asia_sTokyo`, `America/Argentina/Buenos_Aires` is
+`tstz_America_sArgentina_sBuenos__Aires`, `Etc/GMT+9` is `tstz_Etc_sGMT_p9` and `+05:45` is
+`tstz__p05_c45`. To decode, drop `tstz_` and read left to right: an underscore starts an escape,
+anything else is a literal character.
+
+- The types a request can use are the ones its `setup_sql`, `sql` and `followup_sql` name (after
+  variable substitution). Any zone name is accepted: the name is a label and is not checked against
+  a time zone database. A request that names none is not affected. Every word of this shape counts,
+  also in a comment, a string or a column name, and ICU is loaded for a request that has one.
+- Type names are case-insensitive, as in DuckDB. The type is reported in the canonical spelling
+  above, with the letters of the zone as the request first wrote them.
+- The alias is kept by `typeof`, `DESCRIBE` and `columns` through CTEs, subqueries, views,
+  `COALESCE`, `min`/`max`, window functions, `UNION`, `GROUP BY`, `DISTINCT`, `ORDER BY`, lists and
+  structs.
+- Comparison, `BETWEEN`, `IN` over a list, joins, grouping and `DISTINCT` compare the instants,
+  against the base type and against another zone's alias.
+- An alias converts to `TIMESTAMP WITH TIME ZONE` implicitly, so functions that take the base type
+  accept it. They answer as they do for the base type and return the base type: `at + INTERVAL 1
+  HOUR` and `date_trunc('hour', at)` no longer carry the zone, and `hour(at)` reads the session
+  time zone, not the zone in the type name. Cast the result back to the alias to keep the zone.
+- Where an alias meets another type in one expression, the result has one type. With the base type
+  it is the alias, whichever comes first, so `SELECT base UNION ALL SELECT at` reports every row
+  under the alias. With two zones it is the first for `COALESCE` and set operations and the last
+  for `CASE`.
+- Written to CSV or Parquet, the column is a plain `TIMESTAMP WITH TIME ZONE`.
+
+An alias does not get the conversions the ICU extension provides for the base type, and DuckDB
+plans a few casts without the ones registered for the alias. Until they are covered, cast to
+`TIMESTAMP WITH TIME ZONE` first in these places:
+
+| Expression on an alias `at` | What happens | Instead |
+| :--- | :--- | :--- |
+| `at IN (SELECT ...)`, `at = ANY (SELECT ...)`, `at >= ALL (SELECT ...)` where the subquery returns the base type or another zone | fails with `Unimplemented type for cast` | cast `at`, or the subquery column, so both sides have one type |
+| `OVER (ORDER BY at RANGE BETWEEN INTERVAL ...)` | fails the same way | `ORDER BY CAST(at AS TIMESTAMP WITH TIME ZONE)` |
+| `lag(at, 1, <default of another type>)`, `lead` likewise | fails the same way | cast the default to the alias |
+| `CAST(at AS DATE)`, `date(at)` | fails the same way; `TRY_CAST` gives `NULL` | `CAST(CAST(at AS TIMESTAMP WITH TIME ZONE) AS DATE)` |
+| `CAST('2026-12-02 09:00:00 Asia/Tokyo' AS tstz_Asia_sTokyo)`, or comparing `at` with such a string | fails: a string that names a zone is not read | cast the string to the base type first |
+| `CAST(at AS VARCHAR)`, `CAST(at AS TIMESTAMP)`, and a `TIMESTAMP`, `DATE` or string without offset cast to or compared with `at` | uses UTC, where the base type uses the session time zone | the same under `SET TimeZone = 'UTC'`; otherwise go through the base type |
+
+A request that names more than 32 zones gets no casts between two of them: comparing or combining
+two different zones then fails with `Unimplemented type for cast`, and each still works with the
+base type. A request that names more than 1000 is refused.
+
 ---
 
 ## API Reference
@@ -198,7 +269,8 @@ Executes a SQL query and returns the result rows as a JSON array. Useful for rea
 
 `columns` lists every result column in order, with its DuckDB SQL type as `DESCRIBE` prints it
 (`DECIMAL(38,9)`, `TIMESTAMP WITH TIME ZONE`, `INTEGER[]`, `STRUCT("x" INTEGER)`, ...). It is
-present even when the query returns no rows.
+present even when the query returns no rows. A [zoned timestamp type](#zoned-timestamp-types) is
+reported by its own name, e.g. `tstz_Asia_sTokyo`.
 
 On error, `status` is `"error"` and `message` contains the details. The `columns` and `rows` fields are omitted on error.
 The HTTP status is `400` for a request refused before its SQL ran and `500` for a statement that failed.
