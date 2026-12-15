@@ -927,12 +927,30 @@ fn zoned_timestamp_zone(alias: &str) -> Option<String> {
 /// Finds the zoned timestamp aliases that `statements` name, in the canonical spelling of
 /// [`zoned_timestamp_alias`] and without repeats (a name that differs only in case is a repeat).
 /// Every identifier-shaped word is looked at, wherever it stands, so a name inside a string
-/// literal or a comment counts too; the cost of that is one unused type.
+/// literal or a comment counts too; the cost of that is one unused type. A statement without the
+/// prefix names none, as is the case for most requests, so that is settled before the statement is
+/// split into words.
 fn zoned_timestamp_aliases_in(statements: &[&str]) -> Vec<String> {
     let mut aliases: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // The prefix ends in an underscore: only the letters before one are compared.
+    let stem = ZONED_TIMESTAMP_PREFIX.trim_end_matches('_').as_bytes();
     for statement in statements {
-        let words = statement
+        let bytes = statement.as_bytes();
+        let Some(first) = bytes.iter().enumerate().position(|(at, &byte)| {
+            byte == b'_'
+                && at >= stem.len()
+                && bytes[at - stem.len()..at].eq_ignore_ascii_case(stem)
+        }) else {
+            continue;
+        };
+        // No word before the first prefix is an alias, so the words are read from the start of
+        // the one that holds it. That start is an ASCII byte, so the slice is on a boundary.
+        let start = bytes[..first]
+            .iter()
+            .rposition(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_'))
+            .map_or(0, |at| at + 1);
+        let words = statement[start..]
             .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .filter(|word| word.len() > ZONED_TIMESTAMP_PREFIX.len());
         for word in words {
@@ -4470,6 +4488,17 @@ mod tests {
         );
         assert!(
             zoned_timestamp_aliases_in(&["SELECT TIMESTAMPTZ '2026-12-02 08:22:50+00'"]).is_empty()
+        );
+        // A statement without the prefix names nothing; the prefix is found in any case.
+        assert_eq!(
+            zoned_timestamp_aliases_in(&["SELECT tstz", "SELECT 1", "SELECT x::TsTz_UTC"]),
+            vec!["tstz_UTC"]
+        );
+        // The words are read from the one that holds the first prefix: it is taken whole, and
+        // what follows a character of several bytes is still found.
+        assert_eq!(
+            zoned_timestamp_aliases_in(&["SELECT my_tstz_UTC, 'é'::tstz_Asia_sTokyo, étstz_UTC"]),
+            vec!["tstz_Asia_sTokyo", "tstz_UTC"]
         );
     }
 
