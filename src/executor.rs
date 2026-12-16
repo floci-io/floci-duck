@@ -927,12 +927,30 @@ fn zoned_timestamp_zone(alias: &str) -> Option<String> {
 /// Finds the zoned timestamp aliases that `statements` name, in the canonical spelling of
 /// [`zoned_timestamp_alias`] and without repeats (a name that differs only in case is a repeat).
 /// Every identifier-shaped word is looked at, wherever it stands, so a name inside a string
-/// literal or a comment counts too; the cost of that is one unused type.
+/// literal or a comment counts too; the cost of that is one unused type. A statement without the
+/// prefix names none, as is the case for most requests, so that is settled before the statement is
+/// split into words.
 fn zoned_timestamp_aliases_in(statements: &[&str]) -> Vec<String> {
     let mut aliases: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // The prefix ends in an underscore: only the letters before one are compared.
+    let stem = ZONED_TIMESTAMP_PREFIX.trim_end_matches('_').as_bytes();
     for statement in statements {
-        let words = statement
+        let bytes = statement.as_bytes();
+        let Some(first) = bytes.iter().enumerate().position(|(at, &byte)| {
+            byte == b'_'
+                && at >= stem.len()
+                && bytes[at - stem.len()..at].eq_ignore_ascii_case(stem)
+        }) else {
+            continue;
+        };
+        // No word before the first prefix is an alias, so the words are read from the start of
+        // the one that holds it. That start is an ASCII byte, so the slice is on a boundary.
+        let start = bytes[..first]
+            .iter()
+            .rposition(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_'))
+            .map_or(0, |at| at + 1);
+        let words = statement[start..]
             .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .filter(|word| word.len() > ZONED_TIMESTAMP_PREFIX.len());
         for word in words {
@@ -949,7 +967,7 @@ fn zoned_timestamp_aliases_in(statements: &[&str]) -> Vec<String> {
 }
 
 /// Casts between `TIMESTAMP WITH TIME ZONE` and one of its aliases: both hold the same instant, so
-/// the values and their validity are copied as they are. DuckDB hands the input over flattened.
+/// the values and their validity are copied as they are.
 unsafe extern "C" fn zoned_timestamp_copy_cast(
     _info: duckdb::ffi::duckdb_function_info,
     count: duckdb::ffi::idx_t,
@@ -959,15 +977,27 @@ unsafe extern "C" fn zoned_timestamp_copy_cast(
     use duckdb::ffi;
 
     let count = count as usize;
+    let words = count.div_ceil(64);
+    // SAFETY: DuckDB calls a cast registered through the C API with the input flattened
+    // (`CAPICastFunction` in its `cast_function-c.cpp`) and with a result vector that has room for
+    // `count` values. Each then holds `count` 64-bit values, and a validity mask that is present
+    // holds a bit for each of them, in 64-bit words. A flat input without a mask has no NULL. The
+    // output's mask is then not taken to be absent or all valid: if it has one, as a vector that
+    // is used again may, every row in it is set valid.
     unsafe {
         let source = ffi::duckdb_vector_get_data(input).cast::<i64>();
         let target = ffi::duckdb_vector_get_data(output).cast::<i64>();
         std::ptr::copy_nonoverlapping(source, target, count);
         let validity = ffi::duckdb_vector_get_validity(input);
-        if !validity.is_null() {
+        if validity.is_null() {
+            let target = ffi::duckdb_vector_get_validity(output);
+            if !target.is_null() {
+                std::slice::from_raw_parts_mut(target, words).fill(u64::MAX);
+            }
+        } else {
             ffi::duckdb_vector_ensure_validity_writable(output);
             let target = ffi::duckdb_vector_get_validity(output);
-            std::ptr::copy_nonoverlapping(validity, target, count.div_ceil(64));
+            std::ptr::copy_nonoverlapping(validity, target, words);
         }
     }
     true
@@ -4471,6 +4501,17 @@ mod tests {
         assert!(
             zoned_timestamp_aliases_in(&["SELECT TIMESTAMPTZ '2026-12-02 08:22:50+00'"]).is_empty()
         );
+        // A statement without the prefix names nothing; the prefix is found in any case.
+        assert_eq!(
+            zoned_timestamp_aliases_in(&["SELECT tstz", "SELECT 1", "SELECT x::TsTz_UTC"]),
+            vec!["tstz_UTC"]
+        );
+        // The words are read from the one that holds the first prefix: it is taken whole, and
+        // what follows a character of several bytes is still found.
+        assert_eq!(
+            zoned_timestamp_aliases_in(&["SELECT my_tstz_UTC, 'é'::tstz_Asia_sTokyo, étstz_UTC"]),
+            vec!["tstz_Asia_sTokyo", "tstz_UTC"]
+        );
     }
 
     const ZONED_INSTANT: &str = "TIMESTAMPTZ '2026-12-02 08:22:50.946+00'";
@@ -4918,6 +4959,59 @@ mod tests {
                 expected,
                 "{expression}"
             );
+        }
+    }
+
+    #[test]
+    fn test_zoned_timestamp_cast_sets_an_output_mask_that_exists_valid() {
+        use duckdb::ffi;
+
+        const COUNT: usize = 100;
+        // SAFETY: both chunks are created here with one TIMESTAMP WITH TIME ZONE column and room
+        // for a standard vector, more than COUNT rows, and are destroyed once below; the cast is
+        // called as DuckDB calls it, with flat vectors, and does not read its info argument.
+        unsafe {
+            let mut logical_type =
+                ffi::duckdb_create_logical_type(ffi::DUCKDB_TYPE_DUCKDB_TYPE_TIMESTAMP_TZ);
+            let mut types = [logical_type];
+            let mut input_chunk = ffi::duckdb_create_data_chunk(types.as_mut_ptr(), 1);
+            let mut output_chunk = ffi::duckdb_create_data_chunk(types.as_mut_ptr(), 1);
+            ffi::duckdb_destroy_logical_type(&mut logical_type);
+            let input = ffi::duckdb_data_chunk_get_vector(input_chunk, 0);
+            let output = ffi::duckdb_data_chunk_get_vector(output_chunk, 0);
+
+            let values: Vec<i64> = (0..COUNT as i64).collect();
+            std::ptr::copy_nonoverlapping(
+                values.as_ptr(),
+                ffi::duckdb_vector_get_data(input).cast::<i64>(),
+                COUNT,
+            );
+            assert!(ffi::duckdb_vector_get_validity(input).is_null());
+            // The output held NULLs before, as a vector that is used again may.
+            ffi::duckdb_vector_ensure_validity_writable(output);
+            let mask = ffi::duckdb_vector_get_validity(output);
+            for row in [0, 63, 64, 99] {
+                ffi::duckdb_validity_set_row_invalid(mask, row);
+            }
+
+            assert!(zoned_timestamp_copy_cast(
+                std::ptr::null_mut(),
+                COUNT as ffi::idx_t,
+                input,
+                output,
+            ));
+            let mask = ffi::duckdb_vector_get_validity(output);
+            for row in 0..COUNT as ffi::idx_t {
+                assert!(ffi::duckdb_validity_row_is_valid(mask, row), "row {row}");
+            }
+            let copied = std::slice::from_raw_parts(
+                ffi::duckdb_vector_get_data(output).cast::<i64>(),
+                COUNT,
+            );
+            assert_eq!(copied, values);
+
+            ffi::duckdb_destroy_data_chunk(&mut input_chunk);
+            ffi::duckdb_destroy_data_chunk(&mut output_chunk);
         }
     }
 
