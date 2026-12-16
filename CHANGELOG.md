@@ -1,3 +1,10 @@
+## [1.1.1](https://github.com/floci-io/floci-duck/compare/1.1.0...1.1.1) (2026-12-16)
+
+
+### Performance Improvements
+
+* **query:** skip the zoned timestamp scan when no alias is named ([#18](https://github.com/floci-io/floci-duck/issues/18)) ([5e022df](https://github.com/floci-io/floci-duck/commit/5e022df77f4a88c4a4c7895964b0885c1dc3ea40))
+
 # [1.1.0](https://github.com/floci-io/floci-duck/compare/1.0.0...1.1.0) (2026-12-15)
 
 
