@@ -443,13 +443,17 @@ If the header is omitted, a UUID v4 is generated automatically.
 
 ### Testing
 
-Pull requests run Rust tests and Rust formatting checks through the CI workflow. Run the same
-checks locally with:
+Pull requests run Rust tests, Rust formatting checks, and CLI regression tests through the CI
+workflow. Run the same checks locally with:
 
 ```bash
 cargo test --locked
 cargo fmt --all -- --check
+python3 -m unittest discover -s tests -v
 ```
+
+The CLI regression tests need Python 3, Bash, and `jq`. They use deterministic curl responses
+and do not need a running sidecar or S3 service.
 
 `duck-test` is the integration test CLI for floci-duck. It covers all endpoints and scenarios in named suites.
 
