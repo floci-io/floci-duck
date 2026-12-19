@@ -301,6 +301,11 @@ With `"typed_values": true`, every value is encoded without loss:
 | `LIST`, `STRUCT` | JSON array, JSON object (nested values follow the same rules) |
 | `MAP` | array of `{"key": ..., "value": ...}` |
 
+For every timestamp precision, positive and negative infinity are encoded as `"infinity"` and
+`"-infinity"`. A finite timestamp outside the supported datetime formatter range produces an
+error response. This rule also applies to timestamps inside lists, structs, and maps; JSON `null`
+represents SQL `NULL`.
+
 #### Example: Read a Parquet file from S3
 
 ```json
