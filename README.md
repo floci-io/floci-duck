@@ -81,11 +81,17 @@ Every request runs in a fresh in-memory database, in two phases:
      `EXECUTE` and `EXPLAIN ANALYZE` are refused whatever the list says: the first adds a catalog or
      database of the statement's choosing (attach what a request needs in `setup_sql`), and the
      other two run a statement whose type was never checked.
+   - `locked_setup_sql` runs first, after the lockdown and before `sql`: each entry exactly one
+     `CREATE VIEW` or `CREATE OR REPLACE VIEW` statement, and nothing else, so a client can define
+     its views under the locked configuration. A view binds its query as it is created, so what
+     that query reads goes through the same limits as `sql`. Any other statement in an entry,
+     `CREATE SECRET`, `COPY`, `INSERT`, `ATTACH`, `LOAD`, `INSTALL`, `SET`, `PRAGMA`, `CALL`,
+     `CREATE TABLE` and `CREATE MACRO` among them, is refused before any of the request's SQL runs.
 
 Secrets are never persisted to disk. A request that fails these checks gets HTTP `400`; a statement
 DuckDB fails to run gets `500`. An empty `allowed_prefixes` entry, an `output_s3_path` that is not
-`s3://`, and a `sql` or `followup_sql` of more than one statement are refused before `setup_sql`
-runs. A statement's type is checked once it binds, just before it runs, so a `followup_sql` of a
+`s3://`, a `sql`, `followup_sql` or `locked_setup_sql` entry of more than one statement, and a
+`locked_setup_sql` entry that is not a view definition are refused before `setup_sql` runs. A statement's type is checked once it binds, just before it runs, so a `followup_sql` of a
 type the request does not allow is refused after `sql` has run.
 
 A `setup_sql` that locks the configuration itself, as floci-gcp's does, keeps its own settings, since
@@ -244,6 +250,7 @@ Executes a SQL query and returns the result rows as a JSON array. Useful for rea
 | `s3_use_ssl` | Boolean (Optional) | Use SSL. Auto-detected from the endpoint scheme if omitted. |
 | `s3_url_style` | String (Optional) | `path` or `vhost`. Default: `path`. |
 | `setup_sql` | String (Optional) | Trusted SQL executed before the lockdown and the main query: use it to create views, temp tables, attach catalogs or load extensions. |
+| `locked_setup_sql` | Array of strings (Optional) | View definitions run after the lockdown and before the main query, one `CREATE VIEW` or `CREATE OR REPLACE VIEW` statement each: the reads a view binds go through the request's limits. |
 | `typed_values` | Boolean (Optional) | Encode row values losslessly (see below). Default: `false`. |
 | `followup_sql` | String (Optional) | A second statement run after `sql` in the same session; its result is returned as `followup` (`{ "columns": [...], "rows": [...] }`). Useful to read a table a DML statement just changed. Held to `allowed_statement_types` like `sql`. |
 | `allowed_statement_types` | String array (Optional) | The statement types `sql` and `followup_sql` may be, by DuckDB's names: `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE_INTO`, `COPY`, `CREATE`, `EXPLAIN`, ... Default: `["SELECT"]`. |
@@ -340,6 +347,7 @@ Executes a SQL statement with no row output (fire-and-forget). Supports two mode
 | `s3_url_style` | String (Optional) | `path` or `vhost`. Default: `path`. |
 | `output_s3_path` | String (Optional) | If provided, enables **Athena Mode** — results are exported to this S3 path as CSV. |
 | `setup_sql` | String (Optional) | Trusted SQL executed before the lockdown and the main statement. |
+| `locked_setup_sql` | Array of strings (Optional) | View definitions run after the lockdown and before the main statement, one `CREATE VIEW` or `CREATE OR REPLACE VIEW` statement each. |
 | `variables` | Map (Optional) | Key-value pairs substituted into the SQL as `{{key}}` placeholders. |
 | `allowed_statement_types` | String array (Optional) | The statement types `sql` may be in Firehose mode, by DuckDB's names. Default: `["SELECT"]`. |
 | `allowed_prefixes` | String array (Optional) | Path or URL prefixes the statements may read and write besides `s3://`. An empty entry is refused. |

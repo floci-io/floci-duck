@@ -21,6 +21,12 @@ pub struct ExecuteRequest {
     /// Path prefixes the statements may read and write besides `s3://`; none may be empty.
     #[serde(default)]
     pub allowed_prefixes: Vec<String>,
+    /// View definitions run once the request is locked down, before `sql`: each entry exactly
+    /// one `CREATE VIEW` or `CREATE OR REPLACE VIEW` statement, and nothing else. The reads a view
+    /// binds when it is created then go through the same limits as the request's own statements,
+    /// which `setup_sql`, run before the lockdown, does not.
+    #[serde(default)]
+    pub locked_setup_sql: Vec<String>,
 }
 
 /// Every caller that does not say otherwise may run queries only.
@@ -65,6 +71,12 @@ pub struct QueryRequest {
     /// Path prefixes the statements may read and write besides `s3://`; none may be empty.
     #[serde(default)]
     pub allowed_prefixes: Vec<String>,
+    /// View definitions run once the request is locked down, before `sql`: each entry exactly
+    /// one `CREATE VIEW` or `CREATE OR REPLACE VIEW` statement, and nothing else. The reads a view
+    /// binds when it is created then go through the same limits as the request's own statements,
+    /// which `setup_sql`, run before the lockdown, does not.
+    #[serde(default)]
+    pub locked_setup_sql: Vec<String>,
 }
 
 /// A result as Arrow IPC: one encapsulated schema message and one encapsulated record batch
