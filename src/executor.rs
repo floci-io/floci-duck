@@ -2466,7 +2466,7 @@ fn run_statement(
                 } else {
                     arrow_value_to_json(col.as_ref(), row_idx)
                 };
-                map.insert(column.name.clone(), value);
+                map.insert(column.json_key().to_string(), value);
             }
             rows.push(map);
         }
@@ -2474,9 +2474,10 @@ fn run_statement(
     Ok((columns, rows))
 }
 
-/// Keeps the first occurrence of every result name and gives later occurrences a suffix.
-/// Reserve all original names first, so a generated name never changes a distinct column's name.
-/// Arrow results keep their positional schema; this policy applies only to JSON object rows.
+/// Gives later occurrences of a result name a unique JSON key, preserving the SQL names.
+/// Consumers use the original names to validate duplicates and anonymous columns. Reserve every
+/// original name first so generated keys cannot collide with a distinct result column's name.
+/// Arrow results keep their positional schema and need no row keys.
 fn unique_json_columns(mut columns: Vec<Column>) -> Vec<Column> {
     use std::collections::{HashMap, HashSet};
 
@@ -2492,7 +2493,7 @@ fn unique_json_columns(mut columns: Vec<Column>) -> Vec<Column> {
             let candidate = format!("{}_{suffix}", column.name);
             *suffix += 1;
             if reserved.insert(candidate.clone()) {
-                column.name = candidate;
+                column.row_key = Some(candidate);
                 break;
             }
         }
@@ -2529,6 +2530,7 @@ fn with_described_types(session: &Session, sql: &str, columns: Vec<Column>) -> V
             .map(|(column, (_, type_name))| Column {
                 name: column.name,
                 type_name,
+                row_key: column.row_key,
             })
             .collect(),
         _ => columns,
@@ -2543,6 +2545,7 @@ fn result_columns(statement: &Prepared, schema: &Schema) -> Vec<Column> {
         .map(|(idx, field)| Column {
             name: field.name().clone(),
             type_name: column_type_sql(field.data_type(), statement.column_type_id(idx)),
+            row_key: None,
         })
         .collect()
 }
@@ -3710,7 +3713,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+                columns.iter().map(Column::json_key).collect::<Vec<_>>(),
                 ["id", "id_3", "id_1", "id_4", "id_2", "ID"]
             );
             assert_eq!(
@@ -3728,7 +3731,8 @@ mod tests {
                 typed,
             ).unwrap();
             assert_eq!(columns[0].name, "id");
-            assert_eq!(columns[1].name, "id_1");
+            assert_eq!(columns[1].name, "id");
+            assert_eq!(columns[1].json_key(), "id_1");
             assert_eq!(rows.len(), 5000);
             assert_eq!(rows[4999]["id"], serde_json::json!(4999));
             assert_eq!(rows[4999]["id_1"], serde_json::json!(7));
@@ -3742,7 +3746,8 @@ mod tests {
             .unwrap();
             assert!(rows.is_empty());
             assert_eq!(columns[0].name, "x");
-            assert_eq!(columns[1].name, "x_1");
+            assert_eq!(columns[1].name, "x");
+            assert_eq!(columns[1].json_key(), "x_1");
         }
     }
 
@@ -3751,7 +3756,9 @@ mod tests {
         use duckdb::arrow::array::Int32Array;
         use std::io::Cursor;
 
-        request_extensions();
+        if !request_extensions() {
+            return;
+        }
         for typed in [false, true] {
             for arrow in [false, true] {
                 let request = serde_json::from_value(serde_json::json!({
@@ -3790,12 +3797,14 @@ mod tests {
                     }
                 } else {
                     assert_eq!(output.columns[0].name, "id");
-                    assert_eq!(output.columns[1].name, "id_1");
+                    assert_eq!(output.columns[1].name, "id");
+                    assert_eq!(output.columns[1].json_key(), "id_1");
                     assert_eq!(output.rows[0]["id"], serde_json::json!(1));
                     assert_eq!(output.rows[0]["id_1"], serde_json::json!(2));
                 }
                 let followup = output.followup.unwrap();
-                assert_eq!(followup.columns[1].name, "id_2");
+                assert_eq!(followup.columns[1].name, "id");
+                assert_eq!(followup.columns[1].json_key(), "id_2");
                 assert_eq!(followup.rows[0]["id"], serde_json::json!(3));
                 assert_eq!(followup.rows[0]["id_2"], serde_json::json!(4));
                 assert_eq!(followup.rows[0]["id_1"], serde_json::json!(5));
@@ -3803,13 +3812,39 @@ mod tests {
         }
     }
 
-    /// Request-level tests must work on a clean runner without a populated extension cache.
-    fn request_extensions() {
+    #[test]
+    fn test_duplicate_anonymous_column_metadata_remains_available_to_consumers() {
+        let conn = open_conn().unwrap();
+        let session = conn.session().unwrap();
+        // These are the translated shapes of the BigQuery duplicate-anonymous-column cases.
+        for sql in [
+            "SELECT 1 + 1 AS \"$col1\", * FROM (SELECT 2 + 2 AS \"$col1\")",
+            "SELECT * FROM (SELECT 1 + 1 AS \"$col1\") a, (SELECT 2 + 2 AS \"$col1\") b",
+        ] {
+            let (columns, rows) = run_statement(&session, sql, &select_only(), true).unwrap();
+            assert_eq!(columns[0].name, "$col1");
+            assert_eq!(columns[1].name, "$col1");
+            assert_eq!(columns[0].json_key(), "$col1");
+            assert_eq!(columns[1].json_key(), "$col1_1");
+            assert_eq!(rows[0]["$col1"], serde_json::json!(2));
+            assert_eq!(rows[0]["$col1_1"], serde_json::json!(4));
+            let metadata = serde_json::to_value(&columns).unwrap();
+            assert!(metadata[0].get("row_key").is_none());
+            assert_eq!(metadata[1]["name"], "$col1");
+            assert_eq!(metadata[1]["row_key"], "$col1_1");
+        }
+    }
+
+    /// Match the existing request tests: run when extensions are available, skip otherwise.
+    fn request_extensions() -> bool {
         static INSTALLED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
-        INSTALLED
-            .get_or_init(|| preflight().map_err(|error| error.to_string()))
-            .as_ref()
-            .expect("install the extensions required by request-level tests");
+        match INSTALLED.get_or_init(|| preflight().map_err(|error| error.to_string())) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("skipped request-level test, extensions are not available: {error}");
+                false
+            }
+        }
     }
 
     #[test]

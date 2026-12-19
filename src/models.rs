@@ -94,6 +94,16 @@ pub struct Column {
     pub name: String,
     #[serde(rename = "type")]
     pub type_name: String,
+    /// The JSON row key when it differs from the original SQL name. Omitted for unique names
+    /// and Arrow results, so existing metadata consumers still see the original names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row_key: Option<String>,
+}
+
+impl Column {
+    pub fn json_key(&self) -> &str {
+        self.row_key.as_deref().unwrap_or(&self.name)
+    }
 }
 
 #[derive(Serialize)]
