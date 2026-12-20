@@ -443,6 +443,14 @@ If the header is omitted, a UUID v4 is generated automatically.
 
 ### Testing
 
+Pull requests run Rust tests and Rust formatting checks through the CI workflow. Run the same
+checks locally with:
+
+```bash
+cargo test --locked
+cargo fmt --all -- --check
+```
+
 `duck-test` is the integration test CLI for floci-duck. It covers all endpoints and scenarios in named suites.
 
 #### Prerequisites
