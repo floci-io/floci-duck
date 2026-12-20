@@ -103,6 +103,17 @@ impl Session {
         Ok(statement)
     }
 
+    /// Prepares `sql`, which must be exactly one `CREATE VIEW` or `CREATE OR REPLACE VIEW`
+    /// statement ([`defines_view`]): what a request's `locked_setup_sql` may hold. The bound
+    /// statement must also be a CREATE reporting a count, as [`Session::prepare_allowed`] checks,
+    /// so neither a secret, an attached database, a write nor a setting passes as one.
+    pub fn prepare_view(&self, sql: &str) -> anyhow::Result<Prepared> {
+        if !defines_view(sql) {
+            return Err(Refused(LOCKED_SETUP_ONLY_VIEWS.to_string()).into());
+        }
+        self.prepare_allowed(sql, &["CREATE".to_string()])
+    }
+
     /// Parses `sql` and refuses it unless it holds exactly one statement.
     pub fn single_statement(&self, sql: &str) -> anyhow::Result<Extracted> {
         let extracted = Extracted::new(self.connection, sql)?;
@@ -381,6 +392,33 @@ fn explain_runs_its_statement(sql: &str) -> bool {
         || next.eq_ignore_ascii_case("ANALYSE")
 }
 
+/// Why a `locked_setup_sql` entry is refused. It does not repeat the entry, which may hold values
+/// a client quoted into it.
+pub const LOCKED_SETUP_ONLY_VIEWS: &str =
+    "locked_setup_sql may hold only CREATE VIEW or CREATE OR REPLACE VIEW statements";
+
+/// Whether `sql` starts, past whitespace and comments, with `CREATE VIEW` or
+/// `CREATE OR REPLACE VIEW`. Any other word in their place, `TEMP` and `TABLE` included, fails.
+pub fn defines_view(sql: &str) -> bool {
+    let mut rest = sql;
+    let mut next = || {
+        let text = past_noise(rest);
+        let word = first_word(text);
+        rest = &text[word.len()..];
+        word
+    };
+    if !next().eq_ignore_ascii_case("CREATE") {
+        return false;
+    }
+    let word = next();
+    if word.eq_ignore_ascii_case("VIEW") {
+        return true;
+    }
+    word.eq_ignore_ascii_case("OR")
+        && next().eq_ignore_ascii_case("REPLACE")
+        && next().eq_ignore_ascii_case("VIEW")
+}
+
 /// The first word of `sql` past whitespace, comments and empty statements.
 fn first_keyword(sql: &str) -> &str {
     first_word(past_noise(sql))
@@ -434,6 +472,40 @@ fn past_noise(sql: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_only_a_view_definition_defines_a_view() {
+        for sql in [
+            "CREATE VIEW v AS SELECT 1",
+            "create or replace view \"s\".\"v\" AS SELECT 1",
+            "  -- a comment\n/* a /* nested */ comment */ CREATE\n OR /* x */ REPLACE VIEW v AS SELECT 1",
+        ] {
+            assert!(defines_view(sql), "{sql}");
+        }
+        for sql in [
+            "CREATE TEMP VIEW v AS SELECT 1",
+            "CREATE TABLE t AS SELECT 1",
+            "CREATE OR REPLACE TABLE t AS SELECT 1",
+            "CREATE MACRO m() AS TABLE SELECT 1",
+            "CREATE SECRET s (TYPE s3)",
+            "CREATE OR REPLACE SECRET s (TYPE s3)",
+            "CREATE OR VIEW v AS SELECT 1",
+            "COPY (SELECT 1) TO 's3://b/k'",
+            "INSERT INTO t VALUES (1)",
+            "ATTACH 'x.db'",
+            "LOAD httpfs",
+            "INSTALL httpfs",
+            "SET enable_external_access = true",
+            "RESET lock_configuration",
+            "PRAGMA version",
+            "CALL pragma_version()",
+            "SELECT 1",
+            "VIEW v",
+            "",
+        ] {
+            assert!(!defines_view(sql), "{sql}");
+        }
+    }
 
     #[test]
     fn test_first_keyword_skips_whitespace_and_comments() {

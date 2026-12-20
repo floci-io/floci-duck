@@ -1,6 +1,6 @@
 use crate::egress::{Allowed, Egress};
 use crate::models::{ArrowIpc, ArrowIpcBatch, Column, ExecuteRequest, QueryRequest, QueryResult};
-use crate::session::{Prepared, Refused, Session};
+use crate::session::{LOCKED_SETUP_ONLY_VIEWS, Prepared, Refused, Session, defines_view};
 use duckdb::Connection;
 use duckdb::arrow::array::{
     Array as ArrowArray, BinaryArray, BooleanArray, Decimal128Array, FixedSizeBinaryArray,
@@ -2036,6 +2036,44 @@ fn check_single_statements(statements: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A request's statements, each counted as one: `sql`, its follow-up and each view its locked
+/// setup defines.
+fn statements_of<'a>(
+    sql: &'a str,
+    followup: Option<&'a str>,
+    locked_setup: &'a [String],
+) -> Vec<&'a str> {
+    std::iter::once(sql)
+        .chain(followup)
+        .chain(locked_setup.iter().map(String::as_str))
+        .collect()
+}
+
+/// Refuses a `locked_setup_sql` entry that is not a view definition, before any of the request's
+/// SQL runs; [`Session::prepare_view`] checks each again as it binds.
+fn check_locked_setup(locked_setup: &[String]) -> anyhow::Result<()> {
+    if locked_setup.iter().all(|view| defines_view(view)) {
+        Ok(())
+    } else {
+        Err(Refused(LOCKED_SETUP_ONLY_VIEWS.to_string()).into())
+    }
+}
+
+/// Creates the views of a request's `locked_setup_sql`, in order, once it is locked down: a view
+/// binds its query as it is created, so what that reads is read under the request's limits.
+fn run_locked_setup(session: &Session, locked_setup: &[String]) -> anyhow::Result<()> {
+    if !locked_setup.is_empty() {
+        info!(
+            "Executing {} locked setup view definitions",
+            locked_setup.len()
+        );
+    }
+    for view in locked_setup {
+        session.prepare_view(view)?.execute()?;
+    }
+    Ok(())
+}
+
 /// Refuses what a request asks for that needs no database to judge, before any of its SQL runs.
 fn check_request(allowed_prefixes: &[String], output_s3_path: Option<&str>) -> anyhow::Result<()> {
     // DuckDB reads an empty entry as the working directory, which opens every relative path.
@@ -2238,8 +2276,15 @@ pub fn execute_query(req: ExecuteRequest) -> anyhow::Result<()> {
     let variables = req.variables.clone().unwrap_or_default();
     let sql = apply_variables(&req.sql, &variables);
 
-    // Refused before setup_sql runs: a request's SQL is one statement.
-    check_single_statements(&[&sql])?;
+    // Refused before setup_sql runs: a request's SQL is one statement, and so is each of its
+    // locked setup's, a view definition.
+    let locked_setup: Vec<String> = req
+        .locked_setup_sql
+        .iter()
+        .map(|view| apply_variables(view, &variables))
+        .collect();
+    check_locked_setup(&locked_setup)?;
+    check_single_statements(&statements_of(&sql, None, &locked_setup))?;
     let conn = open_conn()?;
     let session = conn.session()?;
 
@@ -2268,7 +2313,9 @@ pub fn execute_query(req: ExecuteRequest) -> anyhow::Result<()> {
         .as_deref()
         .filter(|setup| !setup.trim().is_empty())
         .map(|setup| apply_variables(setup, &variables));
-    conn.register_zoned_timestamps(&[setup_sql.as_deref().unwrap_or_default(), &sql])?;
+    let mut scanned = vec![setup_sql.as_deref().unwrap_or_default(), sql.as_str()];
+    scanned.extend(locked_setup.iter().map(String::as_str));
+    conn.register_zoned_timestamps(&scanned)?;
 
     if let Some(setup_sql) = &setup_sql {
         info!("Executing setup SQL");
@@ -2277,6 +2324,7 @@ pub fn execute_query(req: ExecuteRequest) -> anyhow::Result<()> {
 
     let reach = reachable(&req.s3_endpoint, use_ssl, &url_style, &req.allowed_prefixes);
     let _egress = lock_down(&session, &req.allowed_prefixes, reach)?;
+    run_locked_setup(&session, &locked_setup)?;
 
     if let Some(output_path) = &req.output_s3_path {
         info!("Athena mode detected. Output path: {}", output_path);
@@ -2319,10 +2367,12 @@ pub fn execute_query_returning(req: QueryRequest) -> anyhow::Result<QueryOutput>
 
     // Refused before setup_sql runs: a request's SQL is one statement, and so is its follow-up.
     // Their types are checked as each runs, since only then do they bind.
-    let statements: Vec<&str> = std::iter::once(req.sql.as_str())
-        .chain(followup_sql)
-        .collect();
-    check_single_statements(&statements)?;
+    check_locked_setup(&req.locked_setup_sql)?;
+    check_single_statements(&statements_of(
+        &req.sql,
+        followup_sql,
+        &req.locked_setup_sql,
+    ))?;
     let conn = open_conn()?;
     let session = conn.session()?;
 
@@ -2346,11 +2396,13 @@ pub fn execute_query_returning(req: QueryRequest) -> anyhow::Result<QueryOutput>
     )?;
     load_extensions(&session);
 
-    conn.register_zoned_timestamps(&[
+    let mut scanned = vec![
         req.setup_sql.as_deref().unwrap_or_default(),
-        &req.sql,
+        req.sql.as_str(),
         req.followup_sql.as_deref().unwrap_or_default(),
-    ])?;
+    ];
+    scanned.extend(req.locked_setup_sql.iter().map(String::as_str));
+    conn.register_zoned_timestamps(&scanned)?;
 
     if let Some(setup) = &req.setup_sql
         && !setup.trim().is_empty()
@@ -2361,6 +2413,7 @@ pub fn execute_query_returning(req: QueryRequest) -> anyhow::Result<QueryOutput>
 
     let reach = reachable(&req.s3_endpoint, use_ssl, &url_style, &req.allowed_prefixes);
     let _egress = lock_down(&session, &req.allowed_prefixes, reach)?;
+    run_locked_setup(&session, &req.locked_setup_sql)?;
 
     let allowed = &req.allowed_statement_types;
     info!("Executing query SQL: {}", req.sql);
@@ -4706,6 +4759,7 @@ mod tests {
                 arrow_ipc: false,
                 allowed_statement_types: types(&["SELECT"]),
                 allowed_prefixes: Vec::new(),
+                locked_setup_sql: Vec::new(),
             })
             .err()
             .unwrap(),
@@ -4724,6 +4778,7 @@ mod tests {
                 variables: None,
                 allowed_statement_types: types(&["SELECT"]),
                 allowed_prefixes: Vec::new(),
+                locked_setup_sql: Vec::new(),
             })
             .err()
             .unwrap(),
@@ -4751,6 +4806,7 @@ mod tests {
             arrow_ipc: false,
             allowed_statement_types: types(allowed),
             allowed_prefixes: Vec::new(),
+            locked_setup_sql: Vec::new(),
         };
         let output = execute_query_returning(request(
             "DELETE FROM t WHERE x = 0",
@@ -4810,6 +4866,7 @@ mod tests {
             variables: None,
             allowed_statement_types: types(&["SELECT"]),
             allowed_prefixes: Vec::new(),
+            locked_setup_sql: Vec::new(),
         })
         .err()
         .unwrap();
@@ -4947,6 +5004,224 @@ mod tests {
             .unwrap_or_else(|error| panic!("{sql}: {error}"))
     }
 
+    /// A query request whose `locked_setup_sql` holds `locked` and whose `setup_sql` holds `setup`.
+    fn locked_setup_request(sql: &str, setup: Option<&str>, locked: &[&str]) -> QueryRequest {
+        QueryRequest {
+            sql: sql.to_string(),
+            s3_endpoint: "http://127.0.0.1:9".to_string(),
+            s3_region: None,
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_use_ssl: None,
+            s3_url_style: None,
+            setup_sql: setup.map(str::to_string),
+            typed_values: true,
+            followup_sql: None,
+            arrow_ipc: false,
+            allowed_statement_types: types(&["SELECT"]),
+            allowed_prefixes: Vec::new(),
+            locked_setup_sql: locked.iter().map(|view| view.to_string()).collect(),
+        }
+    }
+
+    /// A listener on 127.0.0.1 that counts the connections it accepts until it is dropped.
+    struct CountingListener {
+        port: u16,
+        accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CountingListener {
+        fn start() -> CountingListener {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = accepted.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    drop(stream);
+                }
+            });
+            CountingListener { port, accepted }
+        }
+
+        fn accepted(&self) -> usize {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            self.accepted.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn test_a_locked_setup_view_binds_its_reads_under_the_lockdown() {
+        if let Err(error) = preflight() {
+            eprintln!("skipped, httpfs is not available: {error}");
+            return;
+        }
+        let view = |port: u16| {
+            format!(
+                "CREATE VIEW remote AS SELECT * FROM read_csv('http://127.0.0.1:{port}/data.csv')"
+            )
+        };
+        let locked = CountingListener::start();
+        let error = execute_query_returning(locked_setup_request(
+            "SELECT 1 AS one",
+            None,
+            &[&view(locked.port)],
+        ))
+        .err()
+        .expect("a view reading a host the request may not reach is refused");
+        assert_eq!(locked.accepted(), 0, "{error:#}");
+
+        // The same view in setup_sql binds before the lockdown, and reaches the listener.
+        let open = CountingListener::start();
+        let _ = execute_query_returning(locked_setup_request(
+            "SELECT 1 AS one",
+            Some(&format!("{};", view(open.port))),
+            &[],
+        ));
+        assert!(open.accepted() > 0);
+    }
+
+    /// An Iceberg table's metadata, readable under a listed prefix, naming its manifest list on a
+    /// host the request may not reach. Its view, defined in `locked_setup_sql`, reads nothing from
+    /// that host as it binds; defined in `setup_sql`, before the lockdown, it does.
+    #[test]
+    fn test_a_locked_setup_iceberg_view_reads_its_manifest_list_under_the_lockdown() {
+        if let Err(error) = preflight() {
+            eprintln!("skipped, httpfs is not available: {error}");
+            return;
+        }
+        if let Err(error) = open_conn().and_then(|conn| Ok(conn.execute_batch("INSTALL iceberg;")?))
+        {
+            eprintln!("skipped, iceberg is not available: {error}");
+            return;
+        }
+        let metadata = |dir: &std::path::Path, port: u16| {
+            let path = dir.join("v1.metadata.json");
+            let manifest_list = format!("http://127.0.0.1:{port}/t/metadata/snap-1.avro");
+            std::fs::write(
+                &path,
+                serde_json::json!({
+                    "format-version": 2, "table-uuid": "00000000-0000-0000-0000-000000000000",
+                    "location": dir.to_str().unwrap(), "last-sequence-number": 1,
+                    "last-updated-ms": 0, "last-column-id": 1, "current-schema-id": 0,
+                    "schemas": [{"type": "struct", "schema-id": 0,
+                        "fields": [{"id": 1, "name": "id", "required": false, "type": "long"}]}],
+                    "default-spec-id": 0, "partition-specs": [{"spec-id": 0, "fields": []}],
+                    "last-partition-id": 999, "default-sort-order-id": 0,
+                    "sort-orders": [{"order-id": 0, "fields": []}], "properties": {},
+                    "current-snapshot-id": 1,
+                    "snapshots": [{"snapshot-id": 1, "sequence-number": 1, "timestamp-ms": 0,
+                        "summary": {"operation": "append"}, "manifest-list": manifest_list,
+                        "schema-id": 0}],
+                    "snapshot-log": [], "metadata-log": []
+                })
+                .to_string(),
+            )
+            .unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let request = |dir: &std::path::Path, setup: Option<String>, locked: Vec<String>| {
+            let mut request = locked_setup_request("SELECT 1 AS one", None, &[]);
+            request.setup_sql = Some(format!("LOAD iceberg; {}", setup.unwrap_or_default()));
+            request.locked_setup_sql = locked;
+            request.allowed_prefixes = vec![format!("{}/", dir.to_str().unwrap())];
+            request
+        };
+        let view = |path: &str| format!("CREATE VIEW t AS SELECT * FROM iceberg_scan('{path}')");
+
+        let locked_dir =
+            std::env::temp_dir().join(format!("floci-locked-iceberg-{}", std::process::id()));
+        std::fs::create_dir_all(&locked_dir).unwrap();
+        let locked = CountingListener::start();
+        let path = metadata(&locked_dir, locked.port);
+        let outcome = execute_query_returning(request(&locked_dir, None, vec![view(&path)]));
+        assert!(outcome.is_err(), "the view's manifest list was read");
+        assert_eq!(locked.accepted(), 0, "{:#}", outcome.err().unwrap());
+
+        let open_dir =
+            std::env::temp_dir().join(format!("floci-open-iceberg-{}", std::process::id()));
+        std::fs::create_dir_all(&open_dir).unwrap();
+        let open = CountingListener::start();
+        let path = metadata(&open_dir, open.port);
+        let _ = execute_query_returning(request(
+            &open_dir,
+            Some(format!("{};", view(&path))),
+            vec![],
+        ));
+        assert!(open.accepted() > 0);
+        let _ = std::fs::remove_dir_all(&locked_dir);
+        let _ = std::fs::remove_dir_all(&open_dir);
+    }
+
+    #[test]
+    fn test_a_locked_setup_view_is_read_by_the_request() {
+        if let Err(error) = preflight() {
+            eprintln!("skipped, httpfs is not available: {error}");
+            return;
+        }
+        let output = execute_query_returning(locked_setup_request(
+            "SELECT x FROM answers ORDER BY x",
+            Some("CREATE SCHEMA s;"),
+            &[
+                "CREATE VIEW s.answers AS SELECT 42 AS x",
+                "/* a comment */ CREATE OR REPLACE VIEW answers AS SELECT x FROM s.answers",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(output.rows.len(), 1);
+        assert_eq!(output.rows[0]["x"], serde_json::json!(42));
+    }
+
+    #[test]
+    fn test_locked_setup_runs_view_definitions_alone() {
+        if let Err(error) = preflight() {
+            eprintln!("skipped, httpfs is not available: {error}");
+            return;
+        }
+        for statement in [
+            "CREATE SECRET s (TYPE s3, KEY_ID 'k', SECRET 's', ENDPOINT '127.0.0.1:1')",
+            "CREATE OR REPLACE SECRET s (TYPE s3)",
+            "COPY (SELECT 1) TO 's3://bucket/key.csv'",
+            "INSERT INTO t VALUES (1)",
+            "ATTACH ':memory:' AS other",
+            "LOAD httpfs",
+            "INSTALL httpfs",
+            "SET enable_external_access = true",
+            "RESET lock_configuration",
+            "PRAGMA version",
+            "CALL pragma_version()",
+            "CREATE TABLE t2 AS SELECT 1 AS x",
+            "CREATE MACRO m() AS TABLE SELECT 1",
+            "CREATE TEMP VIEW v AS SELECT 1",
+            "SELECT 1",
+        ] {
+            let error = execute_query_returning(locked_setup_request(
+                "SELECT 1 AS one",
+                Some("CREATE TABLE t (x INTEGER);"),
+                &[statement],
+            ))
+            .err()
+            .unwrap_or_else(|| panic!("{statement} ran"));
+            assert!(
+                format!("{error:#}").contains(LOCKED_SETUP_ONLY_VIEWS),
+                "{statement}: {error:#}"
+            );
+        }
+        // An entry is one statement, a view and something else after it included.
+        let error = execute_query_returning(locked_setup_request(
+            "SELECT 1 AS one",
+            None,
+            &["CREATE VIEW v AS SELECT 1; CREATE SECRET s (TYPE s3)"],
+        ))
+        .err()
+        .expect("two statements in one entry are refused");
+        assert!(
+            format!("{error:#}").contains("exactly one SQL statement"),
+            "{error:#}"
+        );
+    }
+
     #[test]
     fn test_zoned_timestamp_alias_reaches_a_locked_down_request() {
         if let Err(error) = preflight() {
@@ -4973,6 +5248,7 @@ mod tests {
             arrow_ipc: false,
             allowed_statement_types: vec!["SELECT".to_string()],
             allowed_prefixes: Vec::new(),
+            locked_setup_sql: Vec::new(),
         })
         .unwrap();
         let type_names = |columns: &[Column]| -> Vec<String> {
