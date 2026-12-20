@@ -111,6 +111,11 @@ reach the port, and a warning is logged at startup. When it is set but empty, or
 floci-duck refuses to start rather than leave the API open. Set it once the client sends the token:
 until then the client's requests are answered `401`.
 
+The token can be supplied from a file instead: `FLOCI_DUCK_TOKEN_FILE` names a file whose content,
+one trailing newline left out, is the token. floci-duck refuses to start when the file cannot be
+read, is not UTF-8, holds no token or holds more than one line, and when both `FLOCI_DUCK_TOKEN` and
+`FLOCI_DUCK_TOKEN_FILE` are set.
+
 ---
 
 ## SQL compatibility helpers
@@ -393,6 +398,7 @@ refused before its SQL ran and `500` for a statement that failed.
 | `FLOCI_DUCK_PORT` | `3000` | Port the server listens on. |
 | `FLOCI_DUCK_LOG` | `info` | Log level (`error`, `warn`, `info`, `debug`, `trace`). |
 | `FLOCI_DUCK_TOKEN` | _(unset)_ | Bearer token `/query` and `/execute` require. Unset leaves them open; set but empty stops startup (see [API token](#api-token)). |
+| `FLOCI_DUCK_TOKEN_FILE` | _(unset)_ | File holding that token, one trailing newline left out, in place of `FLOCI_DUCK_TOKEN`. A file that cannot be read or holds no token, or both set, stops startup. |
 | `FLOCI_DUCK_EXT_DIR` | _(DuckDB default)_ | Override the DuckDB extension directory (useful in Docker to persist extensions across restarts). |
 | `FLOCI_DUCK_S3_REGION` | `us-east-1` | Default S3 region. |
 | `FLOCI_DUCK_S3_ACCESS_KEY` | `flociadmin` | Default S3 access key ID. |

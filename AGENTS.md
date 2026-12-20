@@ -56,6 +56,7 @@
 - `FLOCI_DUCK_EXT_DIR`: Path to a local directory for DuckDB extensions (for offline use).
 - `FLOCI_DUCK_LOG`: Logging level (e.g., `info`, `debug`).
 - `FLOCI_DUCK_TOKEN`: Bearer token required on `/query` and `/execute` (unset: open, with a startup warning; set but empty: floci-duck does not start).
+- `FLOCI_DUCK_TOKEN_FILE`: a file holding that token instead, one trailing newline left out (`auth::token_from_file`); unreadable, empty or multi-line, or set beside `FLOCI_DUCK_TOKEN`: floci-duck does not start.
 - `FLOCI_DUCK_S3_REGION`: Default S3 region (default: `us-east-1`).
 - `FLOCI_DUCK_S3_ACCESS_KEY`: Default S3 access key (default: `flociadmin`).
 - `FLOCI_DUCK_S3_SECRET_KEY`: Default S3 secret key (default: `flociadmin`).

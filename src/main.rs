@@ -40,7 +40,10 @@ async fn serve() {
         .with_env_filter(filter)
         .init();
 
-    let token = match auth::token_from(env::var_os("FLOCI_DUCK_TOKEN")) {
+    let token = match auth::token_from_sources(
+        env::var_os("FLOCI_DUCK_TOKEN"),
+        env::var_os("FLOCI_DUCK_TOKEN_FILE"),
+    ) {
         Ok(token) => token,
         Err(message) => {
             error!("{}", message);
@@ -49,7 +52,7 @@ async fn serve() {
     };
     if token.is_none() {
         warn!(
-            "FLOCI_DUCK_TOKEN is not set: /query and /execute accept requests from anyone who can reach this port"
+            "Neither FLOCI_DUCK_TOKEN nor FLOCI_DUCK_TOKEN_FILE is set: /query and /execute accept requests from anyone who can reach this port"
         );
     }
 
