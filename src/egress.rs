@@ -14,13 +14,17 @@ use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketA
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::warn;
 
 /// The longest request head the proxy reads.
 const MAX_HEAD: usize = 64 * 1024;
-/// How long the proxy waits for a request head, or for a host to accept a connection.
+/// How long the proxy waits for a request head, or for all upstream connection attempts.
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// Leave time for a fresh connection when one TCP handshake is lost.
+const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
+/// Also bound retries when a connector reports a timeout without waiting.
+const MAX_CONNECT_ATTEMPTS: usize = 10;
 
 /// A host, in lower case, and a port.
 type Destination = (String, u16);
@@ -244,11 +248,40 @@ fn read_head(client: &mut TcpStream) -> io::Result<(Vec<u8>, Vec<u8>)> {
 }
 
 fn connect((host, port): &Destination) -> io::Result<TcpStream> {
+    let addresses: Vec<SocketAddr> = (host.as_str(), *port).to_socket_addrs()?.collect();
+    connect_addresses(&addresses, TIMEOUT, TcpStream::connect_timeout)
+}
+
+fn connect_addresses(
+    addresses: &[SocketAddr],
+    timeout: Duration,
+    mut dial: impl FnMut(&SocketAddr, Duration) -> io::Result<TcpStream>,
+) -> io::Result<TcpStream> {
+    let deadline = Instant::now() + timeout;
     let mut last = io::Error::new(io::ErrorKind::NotFound, "the host has no address");
-    for address in (host.as_str(), *port).to_socket_addrs()? {
-        match TcpStream::connect_timeout(&address, TIMEOUT) {
-            Ok(stream) => return Ok(stream),
-            Err(error) => last = error,
+    for attempt in 0..MAX_CONNECT_ATTEMPTS {
+        let mut timed_out = false;
+        for address in addresses {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(last);
+            }
+            match dial(address, remaining.min(CONNECT_ATTEMPT_TIMEOUT)) {
+                Ok(stream) => return Ok(stream),
+                Err(error) => {
+                    timed_out |= error.kind() == io::ErrorKind::TimedOut;
+                    last = error;
+                }
+            }
+        }
+        if !timed_out {
+            return Err(last);
+        }
+        if attempt + 1 < MAX_CONNECT_ATTEMPTS && Instant::now() < deadline {
+            warn!(
+                completed_round = attempt + 1,
+                "Retrying a timed-out upstream connection before sending request bytes"
+            );
         }
     }
     Err(last)
@@ -477,5 +510,96 @@ mod tests {
         assert!(!permits("sub.staging.example", 443));
         assert!(permits("::1", 8080));
         assert!(!permits("bucket", 80));
+    }
+    #[test]
+    fn timed_out_connection_is_retried_before_the_request_is_sent() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let received = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut bytes = Vec::new();
+            stream.read_to_end(&mut bytes).unwrap();
+            bytes
+        });
+        let mut calls = 0;
+        let mut stream = connect_addresses(&[address], TIMEOUT, |candidate, timeout| {
+            calls += 1;
+            assert_eq!(*candidate, address);
+            assert!(timeout <= CONNECT_ATTEMPT_TIMEOUT);
+            if calls == 1 {
+                Err(io::ErrorKind::TimedOut.into())
+            } else {
+                TcpStream::connect_timeout(candidate, timeout)
+            }
+        })
+        .expect("a fresh connection should recover the timed-out handshake");
+        stream.write_all(b"one request").unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(received.join().unwrap(), b"one request");
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn a_refused_address_does_not_hide_an_earlier_retryable_timeout() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let refused = SocketAddr::from(([127, 0, 0, 2], address.port()));
+        let mut tried = Vec::new();
+        let stream = connect_addresses(&[address, refused], TIMEOUT, |candidate, timeout| {
+            tried.push(*candidate);
+            match tried.len() {
+                1 => Err(io::ErrorKind::TimedOut.into()),
+                2 => Err(io::ErrorKind::ConnectionRefused.into()),
+                _ => TcpStream::connect_timeout(candidate, timeout),
+            }
+        })
+        .expect("the timed-out address should get a fresh connection attempt");
+        drop(stream);
+        assert_eq!(tried, vec![address, refused, address]);
+    }
+
+    #[test]
+    fn connection_refusals_are_not_retried() {
+        let address = SocketAddr::from(([127, 0, 0, 1], 1));
+        let mut calls = 0;
+        let error = connect_addresses(&[address], TIMEOUT, |_, _| {
+            calls += 1;
+            Err(io::ErrorKind::ConnectionRefused.into())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn immediately_reported_timeouts_have_a_bounded_number_of_attempts() {
+        let address = SocketAddr::from(([127, 0, 0, 1], 1));
+        let mut calls = 0;
+        let error = connect_addresses(&[address], TIMEOUT, |_, timeout| {
+            calls += 1;
+            assert!(!timeout.is_zero());
+            Err(io::ErrorKind::TimedOut.into())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            calls <= 10,
+            "a fast timeout must not cause an unbounded retry loop"
+        );
+    }
+
+    #[test]
+    fn connection_attempts_share_one_deadline() {
+        let addresses = [SocketAddr::from(([127, 0, 0, 1], 1)); 20];
+        let budget = Duration::from_millis(10);
+        let mut calls = 0;
+        let error = connect_addresses(&addresses, budget, |_, remaining| {
+            calls += 1;
+            thread::sleep(remaining);
+            Err(io::ErrorKind::TimedOut.into())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(calls, 1, "the first call used the entire shared deadline");
     }
 }
