@@ -272,6 +272,15 @@ Executes a SQL query and returns the result rows as a JSON array. Useful for rea
 present even when the query returns no rows. A [zoned timestamp type](#zoned-timestamp-types) is
 reported by its own name, e.g. `tstz_Asia_sTokyo`.
 
+JSON row keys are unique. The first occurrence of a column name keeps its name; later occurrences
+receive `_1`, `_2`, and so on, skipping names already present in the result. For example,
+`SELECT 1 AS id, 2 AS id, 3 AS id_1` returns the row `{"id": 1, "id_2": 2, "id_1": 3}`.
+Column metadata always retains the original SQL `name`, including duplicates. A column whose
+JSON key differs includes `row_key` (the second column above has `"name": "id", "row_key": "id_2"`).
+Read a row using `row_key` when present, or `name` otherwise. Keeping the original names lets
+consumers validate duplicates and apply their SQL dialect's naming rules. This also applies to
+follow-up JSON results. Arrow IPC retains the original positional schema and omits `row_key`.
+
 On error, `status` is `"error"` and `message` contains the details. The `columns` and `rows` fields are omitted on error.
 The HTTP status is `400` for a request refused before its SQL ran and `500` for a statement that failed.
 

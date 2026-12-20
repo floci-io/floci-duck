@@ -2449,32 +2449,56 @@ fn run_statement(
 ) -> anyhow::Result<(Vec<Column>, Rows)> {
     let statement = session.prepare_allowed(sql, allowed)?;
     let (schema, batches) = statement.query_arrow()?;
-    let columns = with_described_types(session, sql, result_columns(&statement, &schema));
+    let columns = unique_json_columns(with_described_types(
+        session,
+        sql,
+        result_columns(&statement, &schema),
+    ));
 
     let mut rows = Vec::new();
     for batch in &batches {
-        let field_names: Vec<String> = batch
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| f.name().clone())
-            .collect();
-
         for row_idx in 0..batch.num_rows() {
             let mut map = serde_json::Map::new();
-            for (col_idx, name) in field_names.iter().enumerate() {
+            for (col_idx, column) in columns.iter().enumerate() {
                 let col = batch.column(col_idx);
                 let value = if typed_values {
                     arrow_value_to_typed_json(col.as_ref(), row_idx)
                 } else {
                     arrow_value_to_json(col.as_ref(), row_idx)
                 };
-                map.insert(name.clone(), value);
+                map.insert(column.json_key().to_string(), value);
             }
             rows.push(map);
         }
     }
     Ok((columns, rows))
+}
+
+/// Gives later occurrences of a result name a unique JSON key, preserving the SQL names.
+/// Consumers use the original names to validate duplicates and anonymous columns. Reserve every
+/// original name first so generated keys cannot collide with a distinct result column's name.
+/// Arrow results keep their positional schema and need no row keys.
+fn unique_json_columns(mut columns: Vec<Column>) -> Vec<Column> {
+    use std::collections::{HashMap, HashSet};
+
+    let mut reserved: HashSet<String> = columns.iter().map(|column| column.name.clone()).collect();
+    let mut seen = HashSet::new();
+    let mut suffixes = HashMap::new();
+    for column in &mut columns {
+        if seen.insert(column.name.clone()) {
+            continue;
+        }
+        let suffix = suffixes.entry(column.name.clone()).or_insert(1);
+        loop {
+            let candidate = format!("{}_{suffix}", column.name);
+            *suffix += 1;
+            if reserved.insert(candidate.clone()) {
+                column.row_key = Some(candidate);
+                break;
+            }
+        }
+    }
+    columns
 }
 
 /**
@@ -2506,6 +2530,7 @@ fn with_described_types(session: &Session, sql: &str, columns: Vec<Column>) -> V
             .map(|(column, (_, type_name))| Column {
                 name: column.name,
                 type_name,
+                row_key: column.row_key,
             })
             .collect(),
         _ => columns,
@@ -2520,6 +2545,7 @@ fn result_columns(statement: &Prepared, schema: &Schema) -> Vec<Column> {
         .map(|(idx, field)| Column {
             name: field.name().clone(),
             type_name: column_type_sql(field.data_type(), statement.column_type_id(idx)),
+            row_key: None,
         })
         .collect()
 }
@@ -3672,6 +3698,153 @@ mod tests {
         assert_eq!(row["d"], serde_json::json!("[Date32]"));
         assert!(row["arr"].as_str().unwrap().starts_with("[List("));
         assert_eq!(row["nan"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn test_json_results_preserve_duplicate_names_and_reserved_suffixes() {
+        let conn = open_conn().unwrap();
+        let session = conn.session().unwrap();
+        for typed in [false, true] {
+            let (columns, rows) = run_statement(
+                &session,
+                "SELECT 1 AS id, 2 AS id, 3 AS id_1, 4 AS id, 5 AS id_2, 6 AS \"ID\"",
+                &select_only(),
+                typed,
+            )
+            .unwrap();
+            assert_eq!(
+                columns.iter().map(Column::json_key).collect::<Vec<_>>(),
+                ["id", "id_3", "id_1", "id_4", "id_2", "ID"]
+            );
+            assert_eq!(
+                rows[0],
+                serde_json::json!({"id":1,"id_3":2,"id_1":3,"id_4":4,"id_2":5,"ID":6})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            );
+
+            let (columns, rows) = run_statement(
+                &session,
+                "SELECT a.id, b.id FROM range(5000) a(id) CROSS JOIN (VALUES (7)) b(id) ORDER BY a.id",
+                &select_only(),
+                typed,
+            ).unwrap();
+            assert_eq!(columns[0].name, "id");
+            assert_eq!(columns[1].name, "id");
+            assert_eq!(columns[1].json_key(), "id_1");
+            assert_eq!(rows.len(), 5000);
+            assert_eq!(rows[4999]["id"], serde_json::json!(4999));
+            assert_eq!(rows[4999]["id_1"], serde_json::json!(7));
+
+            let (columns, rows) = run_statement(
+                &session,
+                "SELECT 1 AS x, 2 AS x WHERE false",
+                &select_only(),
+                typed,
+            )
+            .unwrap();
+            assert!(rows.is_empty());
+            assert_eq!(columns[0].name, "x");
+            assert_eq!(columns[1].name, "x");
+            assert_eq!(columns[1].json_key(), "x_1");
+        }
+    }
+
+    #[test]
+    fn test_duplicate_names_in_request_followups_and_arrow_results() {
+        use duckdb::arrow::array::Int32Array;
+        use std::io::Cursor;
+
+        if !request_extensions() {
+            return;
+        }
+        for typed in [false, true] {
+            for arrow in [false, true] {
+                let request = serde_json::from_value(serde_json::json!({
+                    "sql":"SELECT 1::INTEGER AS id, 2::INTEGER AS id",
+                    "followup_sql":"SELECT 3 AS id, 4 AS id, 5 AS id_1",
+                    "s3_endpoint":"http://localhost:4566",
+                    "typed_values":typed,
+                    "arrow_ipc":arrow,
+                }))
+                .unwrap();
+                let output = execute_query_returning(request).unwrap();
+                if let Some(ipc) = output.arrow {
+                    assert!(output.rows.is_empty());
+                    assert_eq!(output.columns[0].name, "id");
+                    assert_eq!(output.columns[1].name, "id");
+                    let mut stream = decode_base64(&ipc.schema);
+                    for batch in ipc.batches {
+                        stream.extend(decode_base64(&batch.data));
+                    }
+                    let mut reader =
+                        arrow_ipc::reader::StreamReader::try_new(Cursor::new(stream), None)
+                            .unwrap();
+                    let batch = reader.next().unwrap().unwrap();
+                    assert_eq!(batch.schema().field(0).name(), "id");
+                    assert_eq!(batch.schema().field(1).name(), "id");
+                    for (index, expected) in [(0, 1), (1, 2)] {
+                        assert_eq!(
+                            batch
+                                .column(index)
+                                .as_any()
+                                .downcast_ref::<Int32Array>()
+                                .unwrap()
+                                .value(0),
+                            expected
+                        );
+                    }
+                } else {
+                    assert_eq!(output.columns[0].name, "id");
+                    assert_eq!(output.columns[1].name, "id");
+                    assert_eq!(output.columns[1].json_key(), "id_1");
+                    assert_eq!(output.rows[0]["id"], serde_json::json!(1));
+                    assert_eq!(output.rows[0]["id_1"], serde_json::json!(2));
+                }
+                let followup = output.followup.unwrap();
+                assert_eq!(followup.columns[1].name, "id");
+                assert_eq!(followup.columns[1].json_key(), "id_2");
+                assert_eq!(followup.rows[0]["id"], serde_json::json!(3));
+                assert_eq!(followup.rows[0]["id_2"], serde_json::json!(4));
+                assert_eq!(followup.rows[0]["id_1"], serde_json::json!(5));
+            }
+        }
+    }
+
+    #[test]
+    fn test_duplicate_anonymous_column_metadata_remains_available_to_consumers() {
+        let conn = open_conn().unwrap();
+        let session = conn.session().unwrap();
+        // These are the translated shapes of the BigQuery duplicate-anonymous-column cases.
+        for sql in [
+            "SELECT 1 + 1 AS \"$col1\", * FROM (SELECT 2 + 2 AS \"$col1\")",
+            "SELECT * FROM (SELECT 1 + 1 AS \"$col1\") a, (SELECT 2 + 2 AS \"$col1\") b",
+        ] {
+            let (columns, rows) = run_statement(&session, sql, &select_only(), true).unwrap();
+            assert_eq!(columns[0].name, "$col1");
+            assert_eq!(columns[1].name, "$col1");
+            assert_eq!(columns[0].json_key(), "$col1");
+            assert_eq!(columns[1].json_key(), "$col1_1");
+            assert_eq!(rows[0]["$col1"], serde_json::json!(2));
+            assert_eq!(rows[0]["$col1_1"], serde_json::json!(4));
+            let metadata = serde_json::to_value(&columns).unwrap();
+            assert!(metadata[0].get("row_key").is_none());
+            assert_eq!(metadata[1]["name"], "$col1");
+            assert_eq!(metadata[1]["row_key"], "$col1_1");
+        }
+    }
+
+    /// Match the existing request tests: run when extensions are available, skip otherwise.
+    fn request_extensions() -> bool {
+        static INSTALLED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+        match INSTALLED.get_or_init(|| preflight().map_err(|error| error.to_string())) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("skipped request-level test, extensions are not available: {error}");
+                false
+            }
+        }
     }
 
     #[test]
