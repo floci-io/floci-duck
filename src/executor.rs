@@ -1599,7 +1599,10 @@ fn raw_vector_to_json(
         }
         LogicalTypeId::Uuid => {
             let value = unsafe { raw_vector_value::<ffi::duckdb_uhugeint>(vector, index) };
-            let value = ((value.upper as u128) << 64) | value.lower as u128;
+            // DuckDB flips the UUID's most significant bit to preserve UUID ordering in its
+            // signed HUGEINT storage. Undo that transformation before formatting the bytes.
+            let upper = value.upper ^ (1_u64 << 63);
+            let value = ((upper as u128) << 64) | value.lower as u128;
             Ok(serde_json::Value::String(
                 uuid::Uuid::from_u128(value).to_string(),
             ))
@@ -3810,6 +3813,47 @@ mod tests {
                 assert_eq!(followup.rows[0]["id_1"], serde_json::json!(5));
             }
         }
+    }
+
+    #[test]
+    fn test_to_json_string_preserves_uuid_bits_in_scalars_and_nested_values() {
+        let conn = open_conn().unwrap();
+        let session = conn.session().unwrap();
+        for uuid in [
+            "00112233-4455-6677-8899-aabbccddeeff",
+            "80112233-4455-6677-8899-aabbccddeeff",
+            "00000000-0000-0000-0000-000000000000",
+            "ffffffff-ffff-ffff-ffff-ffffffffffff",
+        ] {
+            let sql = format!(
+                "SELECT floci_to_json_string('{uuid}'::UUID), \
+                 floci_to_json_string({{'id':'{uuid}'::UUID,'ids':['{uuid}'::UUID,NULL::UUID]}})"
+            );
+            let (scalar, nested): (String, String) = conn
+                .query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&scalar).unwrap(),
+                serde_json::json!(uuid)
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&nested).unwrap(),
+                serde_json::json!({"id":uuid,"ids":[uuid,null]})
+            );
+            let (_, rows) = run_statement(
+                &session,
+                &format!("SELECT '{uuid}'::UUID AS id, NULL::UUID AS missing"),
+                &select_only(),
+                true,
+            )
+            .unwrap();
+            assert_eq!(rows[0]["id"], serde_json::json!(uuid));
+            assert!(rows[0]["missing"].is_null());
+        }
+        let null: String = conn
+            .query_row("SELECT floci_to_json_string(NULL::UUID)", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(null, "null");
     }
 
     #[test]
