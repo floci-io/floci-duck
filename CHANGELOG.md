@@ -1,3 +1,10 @@
+## [1.1.2](https://github.com/floci-io/floci-duck/compare/1.1.1...1.1.2) (2026-12-20)
+
+
+### Bug Fixes
+
+* **egress:** retry timed-out upstream connections before forwarding ([#28](https://github.com/floci-io/floci-duck/issues/28)) ([186822b](https://github.com/floci-io/floci-duck/commit/186822b64f9a01692ac029751eac1747891999c3))
+
 ## [1.1.1](https://github.com/floci-io/floci-duck/compare/1.1.0...1.1.1) (2026-12-16)
 
 
