@@ -1,3 +1,10 @@
+# [1.2.0](https://github.com/floci-io/floci-duck/compare/1.1.3...1.2.0) (2026-12-20)
+
+
+### Features
+
+* **query:** run a request's view definitions under the locked configuration ([#24](https://github.com/floci-io/floci-duck/issues/24)) ([edcac2a](https://github.com/floci-io/floci-duck/commit/edcac2aa20fd8536c82cf7c05e25f3740824c54e))
+
 ## [1.1.3](https://github.com/floci-io/floci-duck/compare/1.1.2...1.1.3) (2026-12-20)
 
 
