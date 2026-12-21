@@ -1,3 +1,28 @@
+# [1.2.0](https://github.com/floci-io/floci-duck/compare/1.1.3...1.2.0) (2026-12-20)
+
+
+### Features
+
+* **query:** run a request's view definitions under the locked configuration ([#24](https://github.com/floci-io/floci-duck/issues/24)) ([edcac2a](https://github.com/floci-io/floci-duck/commit/edcac2aa20fd8536c82cf7c05e25f3740824c54e))
+
+## [1.1.3](https://github.com/floci-io/floci-duck/compare/1.1.2...1.1.3) (2026-12-20)
+
+
+### Bug Fixes
+
+* **query:** preserve timestamp infinities and report range errors ([76b3e9b](https://github.com/floci-io/floci-duck/commit/76b3e9bdef1feda481b06ac60059ecdfb251dcd9))
+* **query:** preserve UUID bits in JSON serialization ([2496010](https://github.com/floci-io/floci-duck/commit/2496010ec3f6de827e81a30bfdc6c6cae6626397))
+* **query:** preserve values of duplicate result columns ([ba70f02](https://github.com/floci-io/floci-duck/commit/ba70f02a3d616c1ab2dac4ea906fe9d09a614cef))
+* **query:** retain SQL names alongside unique JSON row keys ([f6562c2](https://github.com/floci-io/floci-duck/commit/f6562c2470a60e64574e67b2319b64cdf154bfda))
+* **test:** propagate integration CLI failure counts ([a8ac34f](https://github.com/floci-io/floci-duck/commit/a8ac34f33d5de8137683404b7e60bd752c3da1be))
+
+## [1.1.2](https://github.com/floci-io/floci-duck/compare/1.1.1...1.1.2) (2026-12-20)
+
+
+### Bug Fixes
+
+* **egress:** retry timed-out upstream connections before forwarding ([#28](https://github.com/floci-io/floci-duck/issues/28)) ([186822b](https://github.com/floci-io/floci-duck/commit/186822b64f9a01692ac029751eac1747891999c3))
+
 ## [1.1.1](https://github.com/floci-io/floci-duck/compare/1.1.0...1.1.1) (2026-12-16)
 
 

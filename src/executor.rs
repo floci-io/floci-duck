@@ -1,6 +1,6 @@
 use crate::egress::{Allowed, Egress};
 use crate::models::{ArrowIpc, ArrowIpcBatch, Column, ExecuteRequest, QueryRequest, QueryResult};
-use crate::session::{Prepared, Refused, Session};
+use crate::session::{LOCKED_SETUP_ONLY_VIEWS, Prepared, Refused, Session, defines_view};
 use duckdb::Connection;
 use duckdb::arrow::array::{
     Array as ArrowArray, BinaryArray, BooleanArray, Decimal128Array, FixedSizeBinaryArray,
@@ -1599,7 +1599,10 @@ fn raw_vector_to_json(
         }
         LogicalTypeId::Uuid => {
             let value = unsafe { raw_vector_value::<ffi::duckdb_uhugeint>(vector, index) };
-            let value = ((value.upper as u128) << 64) | value.lower as u128;
+            // DuckDB flips the UUID's most significant bit to preserve UUID ordering in its
+            // signed HUGEINT storage. Undo that transformation before formatting the bytes.
+            let upper = value.upper ^ (1_u64 << 63);
+            let value = ((upper as u128) << 64) | value.lower as u128;
             Ok(serde_json::Value::String(
                 uuid::Uuid::from_u128(value).to_string(),
             ))
@@ -2043,6 +2046,44 @@ fn check_single_statements(statements: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A request's statements, each counted as one: `sql`, its follow-up and each view its locked
+/// setup defines.
+fn statements_of<'a>(
+    sql: &'a str,
+    followup: Option<&'a str>,
+    locked_setup: &'a [String],
+) -> Vec<&'a str> {
+    std::iter::once(sql)
+        .chain(followup)
+        .chain(locked_setup.iter().map(String::as_str))
+        .collect()
+}
+
+/// Refuses a `locked_setup_sql` entry that is not a view definition, before any of the request's
+/// SQL runs; [`Session::prepare_view`] checks each again as it binds.
+fn check_locked_setup(locked_setup: &[String]) -> anyhow::Result<()> {
+    if locked_setup.iter().all(|view| defines_view(view)) {
+        Ok(())
+    } else {
+        Err(Refused(LOCKED_SETUP_ONLY_VIEWS.to_string()).into())
+    }
+}
+
+/// Creates the views of a request's `locked_setup_sql`, in order, once it is locked down: a view
+/// binds its query as it is created, so what that reads is read under the request's limits.
+fn run_locked_setup(session: &Session, locked_setup: &[String]) -> anyhow::Result<()> {
+    if !locked_setup.is_empty() {
+        info!(
+            "Executing {} locked setup view definitions",
+            locked_setup.len()
+        );
+    }
+    for view in locked_setup {
+        session.prepare_view(view)?.execute()?;
+    }
+    Ok(())
+}
+
 /// Refuses what a request asks for that needs no database to judge, before any of its SQL runs.
 fn check_request(allowed_prefixes: &[String], output_s3_path: Option<&str>) -> anyhow::Result<()> {
     // DuckDB reads an empty entry as the working directory, which opens every relative path.
@@ -2245,8 +2286,15 @@ pub fn execute_query(req: ExecuteRequest) -> anyhow::Result<()> {
     let variables = req.variables.clone().unwrap_or_default();
     let sql = apply_variables(&req.sql, &variables);
 
-    // Refused before setup_sql runs: a request's SQL is one statement.
-    check_single_statements(&[&sql])?;
+    // Refused before setup_sql runs: a request's SQL is one statement, and so is each of its
+    // locked setup's, a view definition.
+    let locked_setup: Vec<String> = req
+        .locked_setup_sql
+        .iter()
+        .map(|view| apply_variables(view, &variables))
+        .collect();
+    check_locked_setup(&locked_setup)?;
+    check_single_statements(&statements_of(&sql, None, &locked_setup))?;
     let conn = open_conn()?;
     let session = conn.session()?;
 
@@ -2275,7 +2323,9 @@ pub fn execute_query(req: ExecuteRequest) -> anyhow::Result<()> {
         .as_deref()
         .filter(|setup| !setup.trim().is_empty())
         .map(|setup| apply_variables(setup, &variables));
-    conn.register_zoned_timestamps(&[setup_sql.as_deref().unwrap_or_default(), &sql])?;
+    let mut scanned = vec![setup_sql.as_deref().unwrap_or_default(), sql.as_str()];
+    scanned.extend(locked_setup.iter().map(String::as_str));
+    conn.register_zoned_timestamps(&scanned)?;
 
     if let Some(setup_sql) = &setup_sql {
         info!("Executing setup SQL");
@@ -2284,6 +2334,7 @@ pub fn execute_query(req: ExecuteRequest) -> anyhow::Result<()> {
 
     let reach = reachable(&req.s3_endpoint, use_ssl, &url_style, &req.allowed_prefixes);
     let _egress = lock_down(&session, &req.allowed_prefixes, reach)?;
+    run_locked_setup(&session, &locked_setup)?;
 
     if let Some(output_path) = &req.output_s3_path {
         info!("Athena mode detected. Output path: {}", output_path);
@@ -2326,10 +2377,12 @@ pub fn execute_query_returning(req: QueryRequest) -> anyhow::Result<QueryOutput>
 
     // Refused before setup_sql runs: a request's SQL is one statement, and so is its follow-up.
     // Their types are checked as each runs, since only then do they bind.
-    let statements: Vec<&str> = std::iter::once(req.sql.as_str())
-        .chain(followup_sql)
-        .collect();
-    check_single_statements(&statements)?;
+    check_locked_setup(&req.locked_setup_sql)?;
+    check_single_statements(&statements_of(
+        &req.sql,
+        followup_sql,
+        &req.locked_setup_sql,
+    ))?;
     let conn = open_conn()?;
     let session = conn.session()?;
 
@@ -2353,21 +2406,24 @@ pub fn execute_query_returning(req: QueryRequest) -> anyhow::Result<QueryOutput>
     )?;
     load_extensions(&session);
 
-    conn.register_zoned_timestamps(&[
+    let mut scanned = vec![
         req.setup_sql.as_deref().unwrap_or_default(),
-        &req.sql,
+        req.sql.as_str(),
         req.followup_sql.as_deref().unwrap_or_default(),
-    ])?;
+    ];
+    scanned.extend(req.locked_setup_sql.iter().map(String::as_str));
+    conn.register_zoned_timestamps(&scanned)?;
 
-    if let Some(setup) = &req.setup_sql {
-        if !setup.trim().is_empty() {
-            info!("Executing setup SQL");
-            session.execute_batch(setup)?;
-        }
+    if let Some(setup) = &req.setup_sql
+        && !setup.trim().is_empty()
+    {
+        info!("Executing setup SQL");
+        session.execute_batch(setup)?;
     }
 
     let reach = reachable(&req.s3_endpoint, use_ssl, &url_style, &req.allowed_prefixes);
     let _egress = lock_down(&session, &req.allowed_prefixes, reach)?;
+    run_locked_setup(&session, &req.locked_setup_sql)?;
 
     let allowed = &req.allowed_statement_types;
     info!("Executing query SQL: {}", req.sql);
@@ -2459,32 +2515,56 @@ fn run_statement(
 ) -> anyhow::Result<(Vec<Column>, Rows)> {
     let statement = session.prepare_allowed(sql, allowed)?;
     let (schema, batches) = statement.query_arrow()?;
-    let columns = with_described_types(session, sql, result_columns(&statement, &schema));
+    let columns = unique_json_columns(with_described_types(
+        session,
+        sql,
+        result_columns(&statement, &schema),
+    ));
 
     let mut rows = Vec::new();
     for batch in &batches {
-        let field_names: Vec<String> = batch
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| f.name().clone())
-            .collect();
-
         for row_idx in 0..batch.num_rows() {
             let mut map = serde_json::Map::new();
-            for (col_idx, name) in field_names.iter().enumerate() {
+            for (col_idx, column) in columns.iter().enumerate() {
                 let col = batch.column(col_idx);
                 let value = if typed_values {
-                    arrow_value_to_typed_json(col.as_ref(), row_idx)
+                    arrow_value_to_typed_json(col.as_ref(), row_idx)?
                 } else {
                     arrow_value_to_json(col.as_ref(), row_idx)
                 };
-                map.insert(name.clone(), value);
+                map.insert(column.json_key().to_string(), value);
             }
             rows.push(map);
         }
     }
     Ok((columns, rows))
+}
+
+/// Gives later occurrences of a result name a unique JSON key, preserving the SQL names.
+/// Consumers use the original names to validate duplicates and anonymous columns. Reserve every
+/// original name first so generated keys cannot collide with a distinct result column's name.
+/// Arrow results keep their positional schema and need no row keys.
+fn unique_json_columns(mut columns: Vec<Column>) -> Vec<Column> {
+    use std::collections::{HashMap, HashSet};
+
+    let mut reserved: HashSet<String> = columns.iter().map(|column| column.name.clone()).collect();
+    let mut seen = HashSet::new();
+    let mut suffixes = HashMap::new();
+    for column in &mut columns {
+        if seen.insert(column.name.clone()) {
+            continue;
+        }
+        let suffix = suffixes.entry(column.name.clone()).or_insert(1);
+        loop {
+            let candidate = format!("{}_{suffix}", column.name);
+            *suffix += 1;
+            if reserved.insert(candidate.clone()) {
+                column.row_key = Some(candidate);
+                break;
+            }
+        }
+    }
+    columns
 }
 
 /**
@@ -2516,6 +2596,7 @@ fn with_described_types(session: &Session, sql: &str, columns: Vec<Column>) -> V
             .map(|(column, (_, type_name))| Column {
                 name: column.name,
                 type_name,
+                row_key: column.row_key,
             })
             .collect(),
         _ => columns,
@@ -2530,6 +2611,7 @@ fn result_columns(statement: &Prepared, schema: &Schema) -> Vec<Column> {
         .map(|(idx, field)| Column {
             name: field.name().clone(),
             type_name: column_type_sql(field.data_type(), statement.column_type_id(idx)),
+            row_key: None,
         })
         .collect()
 }
@@ -2615,11 +2697,14 @@ fn arrow_type_sql(t: &DataType) -> String {
 /// `typed_values`. Scalars that JSON can hold exactly stay numbers/booleans; decimals,
 /// temporals and intervals are strings in Arrow's canonical (ISO-8601) text form; blobs
 /// are base64; lists and structs nest.
-pub fn arrow_value_to_typed_json(array: &dyn ArrowArray, idx: usize) -> serde_json::Value {
+pub fn arrow_value_to_typed_json(
+    array: &dyn ArrowArray,
+    idx: usize,
+) -> anyhow::Result<serde_json::Value> {
     if array.is_null(idx) {
-        return serde_json::Value::Null;
+        return Ok(serde_json::Value::Null);
     }
-    match array.data_type() {
+    Ok(match array.data_type() {
         DataType::Float32 | DataType::Float64 => {
             let v = match array.data_type() {
                 DataType::Float32 => array
@@ -2680,7 +2765,7 @@ pub fn arrow_value_to_typed_json(array: &dyn ArrowArray, idx: usize) -> serde_js
                 .unwrap()
                 .value(idx)
                 .as_ref(),
-        ),
+        )?,
         DataType::LargeList(_) => nested_list(
             array
                 .as_any()
@@ -2688,7 +2773,7 @@ pub fn arrow_value_to_typed_json(array: &dyn ArrowArray, idx: usize) -> serde_js
                 .unwrap()
                 .value(idx)
                 .as_ref(),
-        ),
+        )?,
         DataType::FixedSizeList(_, _) => nested_list(
             array
                 .as_any()
@@ -2696,14 +2781,14 @@ pub fn arrow_value_to_typed_json(array: &dyn ArrowArray, idx: usize) -> serde_js
                 .unwrap()
                 .value(idx)
                 .as_ref(),
-        ),
+        )?,
         DataType::Struct(_) => {
             let s = array.as_any().downcast_ref::<StructArray>().unwrap();
             let mut map = serde_json::Map::new();
             for (i, name) in s.column_names().iter().enumerate() {
                 map.insert(
                     name.to_string(),
-                    arrow_value_to_typed_json(s.column(i).as_ref(), idx),
+                    arrow_value_to_typed_json(s.column(i).as_ref(), idx)?,
                 );
             }
             serde_json::Value::Object(map)
@@ -2719,15 +2804,15 @@ pub fn arrow_value_to_typed_json(array: &dyn ArrowArray, idx: usize) -> serde_js
                     let mut pair = serde_json::Map::new();
                     pair.insert(
                         "key".into(),
-                        arrow_value_to_typed_json(entries.column(0).as_ref(), i),
+                        arrow_value_to_typed_json(entries.column(0).as_ref(), i)?,
                     );
                     pair.insert(
                         "value".into(),
-                        arrow_value_to_typed_json(entries.column(1).as_ref(), i),
+                        arrow_value_to_typed_json(entries.column(1).as_ref(), i)?,
                     );
-                    serde_json::Value::Object(pair)
+                    Ok(serde_json::Value::Object(pair))
                 })
-                .collect();
+                .collect::<anyhow::Result<Vec<_>>>()?;
             serde_json::Value::Array(pairs)
         }
         DataType::Timestamp(unit, tz) => {
@@ -2741,27 +2826,36 @@ pub fn arrow_value_to_typed_json(array: &dyn ArrowArray, idx: usize) -> serde_js
                 timestamp_us_to_datetime,
             };
             let any = array.as_any();
+            let value = match unit {
+                TimeUnit::Second => any
+                    .downcast_ref::<TimestampSecondArray>()
+                    .unwrap()
+                    .value(idx),
+                TimeUnit::Millisecond => any
+                    .downcast_ref::<TimestampMillisecondArray>()
+                    .unwrap()
+                    .value(idx),
+                TimeUnit::Microsecond => any
+                    .downcast_ref::<TimestampMicrosecondArray>()
+                    .unwrap()
+                    .value(idx),
+                TimeUnit::Nanosecond => any
+                    .downcast_ref::<TimestampNanosecondArray>()
+                    .unwrap()
+                    .value(idx),
+            };
+            // All DuckDB timestamp precisions use +/-i64::MAX as infinity sentinels.
+            // Check before chrono conversion: nanosecond sentinels otherwise look finite.
+            if value == i64::MAX || value == -i64::MAX {
+                return Ok(serde_json::Value::String(
+                    if value > 0 { "infinity" } else { "-infinity" }.into(),
+                ));
+            }
             let datetime = match unit {
-                TimeUnit::Second => timestamp_s_to_datetime(
-                    any.downcast_ref::<TimestampSecondArray>()
-                        .unwrap()
-                        .value(idx),
-                ),
-                TimeUnit::Millisecond => timestamp_ms_to_datetime(
-                    any.downcast_ref::<TimestampMillisecondArray>()
-                        .unwrap()
-                        .value(idx),
-                ),
-                TimeUnit::Microsecond => timestamp_us_to_datetime(
-                    any.downcast_ref::<TimestampMicrosecondArray>()
-                        .unwrap()
-                        .value(idx),
-                ),
-                TimeUnit::Nanosecond => timestamp_ns_to_datetime(
-                    any.downcast_ref::<TimestampNanosecondArray>()
-                        .unwrap()
-                        .value(idx),
-                ),
+                TimeUnit::Second => timestamp_s_to_datetime(value),
+                TimeUnit::Millisecond => timestamp_ms_to_datetime(value),
+                TimeUnit::Microsecond => timestamp_us_to_datetime(value),
+                TimeUnit::Nanosecond => timestamp_ns_to_datetime(value),
             };
             match datetime {
                 // DuckDB stores TIMESTAMPTZ as a UTC instant; the zone only affects display.
@@ -2770,7 +2864,9 @@ pub fn arrow_value_to_typed_json(array: &dyn ArrowArray, idx: usize) -> serde_js
                     dt.format("%Y-%m-%dT%H:%M:%S%.f"),
                     if tz.is_some() { "Z" } else { "" }
                 )),
-                None => serde_json::Value::Null,
+                None => anyhow::bail!(
+                    "timestamp {value} ({unit:?} since the Unix epoch) is outside the supported datetime range"
+                ),
             }
         }
         // Decimals, dates, times, intervals, dictionaries (ENUM): Arrow's formatter
@@ -2779,15 +2875,15 @@ pub fn arrow_value_to_typed_json(array: &dyn ArrowArray, idx: usize) -> serde_js
             Ok(formatter) => serde_json::Value::String(formatter.value(idx).to_string()),
             Err(_) => serde_json::Value::String(format!("[{:?}]", array.data_type())),
         },
-    }
+    })
 }
 
-fn nested_list(values: &dyn ArrowArray) -> serde_json::Value {
-    serde_json::Value::Array(
+fn nested_list(values: &dyn ArrowArray) -> anyhow::Result<serde_json::Value> {
+    Ok(serde_json::Value::Array(
         (0..values.len())
             .map(|i| arrow_value_to_typed_json(values, i))
-            .collect(),
-    )
+            .collect::<anyhow::Result<Vec<_>>>()?,
+    ))
 }
 
 fn base64_string(bytes: &[u8]) -> String {
@@ -3579,7 +3675,7 @@ mod tests {
                 for (col, field) in batch.schema().fields().iter().enumerate() {
                     let array = batch.column(col);
                     let value = if typed_values {
-                        arrow_value_to_typed_json(array.as_ref(), row)
+                        arrow_value_to_typed_json(array.as_ref(), row).unwrap()
                     } else {
                         arrow_value_to_json(array.as_ref(), row)
                     };
@@ -3682,6 +3778,370 @@ mod tests {
         assert_eq!(row["d"], serde_json::json!("[Date32]"));
         assert!(row["arr"].as_str().unwrap().starts_with("[List("));
         assert_eq!(row["nan"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn test_json_results_preserve_duplicate_names_and_reserved_suffixes() {
+        let conn = open_conn().unwrap();
+        let session = conn.session().unwrap();
+        for typed in [false, true] {
+            let (columns, rows) = run_statement(
+                &session,
+                "SELECT 1 AS id, 2 AS id, 3 AS id_1, 4 AS id, 5 AS id_2, 6 AS \"ID\"",
+                &select_only(),
+                typed,
+            )
+            .unwrap();
+            assert_eq!(
+                columns.iter().map(Column::json_key).collect::<Vec<_>>(),
+                ["id", "id_3", "id_1", "id_4", "id_2", "ID"]
+            );
+            assert_eq!(
+                rows[0],
+                serde_json::json!({"id":1,"id_3":2,"id_1":3,"id_4":4,"id_2":5,"ID":6})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+            );
+
+            let (columns, rows) = run_statement(
+                &session,
+                "SELECT a.id, b.id FROM range(5000) a(id) CROSS JOIN (VALUES (7)) b(id) ORDER BY a.id",
+                &select_only(),
+                typed,
+            ).unwrap();
+            assert_eq!(columns[0].name, "id");
+            assert_eq!(columns[1].name, "id");
+            assert_eq!(columns[1].json_key(), "id_1");
+            assert_eq!(rows.len(), 5000);
+            assert_eq!(rows[4999]["id"], serde_json::json!(4999));
+            assert_eq!(rows[4999]["id_1"], serde_json::json!(7));
+
+            let (columns, rows) = run_statement(
+                &session,
+                "SELECT 1 AS x, 2 AS x WHERE false",
+                &select_only(),
+                typed,
+            )
+            .unwrap();
+            assert!(rows.is_empty());
+            assert_eq!(columns[0].name, "x");
+            assert_eq!(columns[1].name, "x");
+            assert_eq!(columns[1].json_key(), "x_1");
+        }
+    }
+
+    #[test]
+    fn test_duplicate_names_in_request_followups_and_arrow_results() {
+        use duckdb::arrow::array::Int32Array;
+        use std::io::Cursor;
+
+        if !request_extensions() {
+            return;
+        }
+        for typed in [false, true] {
+            for arrow in [false, true] {
+                let request = serde_json::from_value(serde_json::json!({
+                    "sql":"SELECT 1::INTEGER AS id, 2::INTEGER AS id",
+                    "followup_sql":"SELECT 3 AS id, 4 AS id, 5 AS id_1",
+                    "s3_endpoint":"http://localhost:4566",
+                    "typed_values":typed,
+                    "arrow_ipc":arrow,
+                }))
+                .unwrap();
+                let output = execute_query_returning(request).unwrap();
+                if let Some(ipc) = output.arrow {
+                    assert!(output.rows.is_empty());
+                    assert_eq!(output.columns[0].name, "id");
+                    assert_eq!(output.columns[1].name, "id");
+                    let mut stream = decode_base64(&ipc.schema);
+                    for batch in ipc.batches {
+                        stream.extend(decode_base64(&batch.data));
+                    }
+                    let mut reader =
+                        arrow_ipc::reader::StreamReader::try_new(Cursor::new(stream), None)
+                            .unwrap();
+                    let batch = reader.next().unwrap().unwrap();
+                    assert_eq!(batch.schema().field(0).name(), "id");
+                    assert_eq!(batch.schema().field(1).name(), "id");
+                    for (index, expected) in [(0, 1), (1, 2)] {
+                        assert_eq!(
+                            batch
+                                .column(index)
+                                .as_any()
+                                .downcast_ref::<Int32Array>()
+                                .unwrap()
+                                .value(0),
+                            expected
+                        );
+                    }
+                } else {
+                    assert_eq!(output.columns[0].name, "id");
+                    assert_eq!(output.columns[1].name, "id");
+                    assert_eq!(output.columns[1].json_key(), "id_1");
+                    assert_eq!(output.rows[0]["id"], serde_json::json!(1));
+                    assert_eq!(output.rows[0]["id_1"], serde_json::json!(2));
+                }
+                let followup = output.followup.unwrap();
+                assert_eq!(followup.columns[1].name, "id");
+                assert_eq!(followup.columns[1].json_key(), "id_2");
+                assert_eq!(followup.rows[0]["id"], serde_json::json!(3));
+                assert_eq!(followup.rows[0]["id_2"], serde_json::json!(4));
+                assert_eq!(followup.rows[0]["id_1"], serde_json::json!(5));
+            }
+        }
+    }
+
+    #[test]
+    fn test_to_json_string_preserves_uuid_bits_in_scalars_and_nested_values() {
+        let conn = open_conn().unwrap();
+        let session = conn.session().unwrap();
+        for uuid in [
+            "00112233-4455-6677-8899-aabbccddeeff",
+            "80112233-4455-6677-8899-aabbccddeeff",
+            "00000000-0000-0000-0000-000000000000",
+            "ffffffff-ffff-ffff-ffff-ffffffffffff",
+        ] {
+            let sql = format!(
+                "SELECT floci_to_json_string('{uuid}'::UUID), \
+                 floci_to_json_string({{'id':'{uuid}'::UUID,'ids':['{uuid}'::UUID,NULL::UUID]}})"
+            );
+            let (scalar, nested): (String, String) = conn
+                .query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&scalar).unwrap(),
+                serde_json::json!(uuid)
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&nested).unwrap(),
+                serde_json::json!({"id":uuid,"ids":[uuid,null]})
+            );
+            let (_, rows) = run_statement(
+                &session,
+                &format!("SELECT '{uuid}'::UUID AS id, NULL::UUID AS missing"),
+                &select_only(),
+                true,
+            )
+            .unwrap();
+            assert_eq!(rows[0]["id"], serde_json::json!(uuid));
+            assert!(rows[0]["missing"].is_null());
+        }
+        let null: String = conn
+            .query_row("SELECT floci_to_json_string(NULL::UUID)", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(null, "null");
+    }
+
+    #[test]
+    fn test_typed_timestamp_infinities_in_all_precisions_and_nested_values() {
+        let conn = open_conn().unwrap();
+        let session = conn.session().unwrap();
+        for kind in [
+            "TIMESTAMP_S",
+            "TIMESTAMP_MS",
+            "TIMESTAMP",
+            "TIMESTAMP_NS",
+            "TIMESTAMPTZ",
+        ] {
+            let sql = format!(
+                "SELECT 'infinity'::{kind} AS pos, '-infinity'::{kind} AS neg, NULL::{kind} AS missing, \
+                 ['infinity'::{kind},'-infinity'::{kind},NULL::{kind}] AS xs, \
+                 {{'at':'infinity'::{kind}}} AS st, \
+                 MAP(['at'],['-infinity'::{kind}]) AS m, \
+                 ['infinity'::{kind}]::{kind}[1] AS fixed"
+            );
+            let (_, rows) = run_statement(&session, &sql, &select_only(), true).unwrap();
+            let row = &rows[0];
+            assert_eq!(row["pos"], serde_json::json!("infinity"), "{kind}");
+            assert_eq!(row["neg"], serde_json::json!("-infinity"), "{kind}");
+            assert!(row["missing"].is_null());
+            assert_eq!(
+                row["xs"],
+                serde_json::json!(["infinity", "-infinity", null])
+            );
+            assert_eq!(row["st"], serde_json::json!({"at":"infinity"}));
+            assert_eq!(
+                row["m"],
+                serde_json::json!([{"key":"at","value":"-infinity"}])
+            );
+            assert_eq!(row["fixed"], serde_json::json!(["infinity"]));
+        }
+    }
+
+    #[test]
+    fn test_typed_timestamp_range_errors_propagate_through_nested_values_and_requests() {
+        let conn = open_conn().unwrap();
+        let session = conn.session().unwrap();
+        for expression in [
+            "TIMESTAMP '294000-01-01'",
+            "[TIMESTAMP '294000-01-01']",
+            "[TIMESTAMP '294000-01-01']::TIMESTAMP[1]",
+            "{'at':TIMESTAMP '294000-01-01'}",
+            "MAP(['at'],[TIMESTAMP '294000-01-01'])",
+        ] {
+            let error = run_statement(
+                &session,
+                &format!("SELECT {expression} AS ts"),
+                &select_only(),
+                true,
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("outside the supported datetime range"),
+                "{expression}: {error}"
+            );
+        }
+        let (_, rows) = run_statement(
+            &session,
+            "SELECT TIMESTAMP '262000-01-01' AS ts",
+            &select_only(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(rows[0]["ts"], serde_json::json!("+262000-01-01T00:00:00"));
+        let (_, rows) = run_statement(
+            &session,
+            "SELECT TIMESTAMP '294000-01-01' AS ts",
+            &select_only(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            rows[0]["ts"],
+            serde_json::json!("[Timestamp(Microsecond, None)]")
+        );
+
+        if !request_extensions() {
+            return;
+        }
+        for followup in [false, true] {
+            let request = serde_json::from_value(serde_json::json!({
+                "sql":if followup {"SELECT 1"} else {"SELECT TIMESTAMP '294000-01-01'"},
+                "followup_sql":if followup {Some("SELECT TIMESTAMP '294000-01-01'")} else {None},
+                "typed_values":true,
+                "s3_endpoint":"http://localhost:4566",
+            }))
+            .unwrap();
+            let error = execute_query_returning(request).err().unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("outside the supported datetime range"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_duplicate_anonymous_column_metadata_remains_available_to_consumers() {
+        let conn = open_conn().unwrap();
+        let session = conn.session().unwrap();
+        // These are the translated shapes of the BigQuery duplicate-anonymous-column cases.
+        for sql in [
+            "SELECT 1 + 1 AS \"$col1\", * FROM (SELECT 2 + 2 AS \"$col1\")",
+            "SELECT * FROM (SELECT 1 + 1 AS \"$col1\") a, (SELECT 2 + 2 AS \"$col1\") b",
+        ] {
+            let (columns, rows) = run_statement(&session, sql, &select_only(), true).unwrap();
+            assert_eq!(columns[0].name, "$col1");
+            assert_eq!(columns[1].name, "$col1");
+            assert_eq!(columns[0].json_key(), "$col1");
+            assert_eq!(columns[1].json_key(), "$col1_1");
+            assert_eq!(rows[0]["$col1"], serde_json::json!(2));
+            assert_eq!(rows[0]["$col1_1"], serde_json::json!(4));
+            let metadata = serde_json::to_value(&columns).unwrap();
+            assert!(metadata[0].get("row_key").is_none());
+            assert_eq!(metadata[1]["name"], "$col1");
+            assert_eq!(metadata[1]["row_key"], "$col1_1");
+        }
+    }
+
+    /// Match the existing request tests: run when extensions are available, skip otherwise.
+    fn request_extensions() -> bool {
+        static INSTALLED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+        match INSTALLED.get_or_init(|| preflight().map_err(|error| error.to_string())) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("skipped request-level test, extensions are not available: {error}");
+                false
+            }
+        }
+    }
+
+    #[test]
+    fn test_typed_timestamp_finite_values_at_each_precision() {
+        use duckdb::arrow::array::{
+            TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+            TimestampSecondArray,
+        };
+        let arrays: Vec<(Box<dyn ArrowArray>, &str, &str)> = vec![
+            (
+                Box::new(TimestampSecondArray::from(vec![-1, 1])),
+                "1969-12-31T23:59:59",
+                "1970-01-01T00:00:01",
+            ),
+            (
+                Box::new(TimestampMillisecondArray::from(vec![-1, 1])),
+                "1969-12-31T23:59:59.999",
+                "1970-01-01T00:00:00.001",
+            ),
+            (
+                Box::new(TimestampMicrosecondArray::from(vec![-1, 1])),
+                "1969-12-31T23:59:59.999999",
+                "1970-01-01T00:00:00.000001",
+            ),
+            (
+                Box::new(TimestampNanosecondArray::from(vec![-1, 1])),
+                "1969-12-31T23:59:59.999999999",
+                "1970-01-01T00:00:00.000000001",
+            ),
+        ];
+        for (array, negative, positive) in arrays {
+            assert_eq!(
+                arrow_value_to_typed_json(array.as_ref(), 0).unwrap(),
+                serde_json::json!(negative)
+            );
+            assert_eq!(
+                arrow_value_to_typed_json(array.as_ref(), 1).unwrap(),
+                serde_json::json!(positive)
+            );
+        }
+        let outside: Vec<Box<dyn ArrowArray>> = vec![
+            Box::new(TimestampSecondArray::from(vec![
+                i64::MAX - 1,
+                -i64::MAX + 1,
+            ])),
+            Box::new(TimestampMillisecondArray::from(vec![
+                i64::MAX - 1,
+                -i64::MAX + 1,
+            ])),
+            Box::new(TimestampMicrosecondArray::from(vec![
+                i64::MAX - 1,
+                -i64::MAX + 1,
+            ])),
+        ];
+        for array in outside {
+            for index in 0..2 {
+                let error = arrow_value_to_typed_json(array.as_ref(), index).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("outside the supported datetime range")
+                );
+            }
+        }
+        // Nanoseconds fit within chrono's range even at the finite limits next to the sentinels.
+        let nanos = TimestampNanosecondArray::from(vec![i64::MAX - 1, -i64::MAX + 1]);
+        assert_eq!(
+            arrow_value_to_typed_json(&nanos, 0).unwrap(),
+            serde_json::json!("2262-04-11T23:47:16.854775806")
+        );
+        assert_eq!(
+            arrow_value_to_typed_json(&nanos, 1).unwrap(),
+            serde_json::json!("1677-09-21T00:12:43.145224194")
+        );
     }
 
     #[test]
@@ -4329,6 +4789,7 @@ mod tests {
                 arrow_ipc: false,
                 allowed_statement_types: types(&["SELECT"]),
                 allowed_prefixes: Vec::new(),
+                locked_setup_sql: Vec::new(),
             })
             .err()
             .unwrap(),
@@ -4347,6 +4808,7 @@ mod tests {
                 variables: None,
                 allowed_statement_types: types(&["SELECT"]),
                 allowed_prefixes: Vec::new(),
+                locked_setup_sql: Vec::new(),
             })
             .err()
             .unwrap(),
@@ -4452,6 +4914,7 @@ mod tests {
             arrow_ipc: false,
             allowed_statement_types: types(allowed),
             allowed_prefixes: Vec::new(),
+            locked_setup_sql: Vec::new(),
         };
         let output = execute_query_returning(request(
             "DELETE FROM t WHERE x = 0",
@@ -4511,6 +4974,7 @@ mod tests {
             variables: None,
             allowed_statement_types: types(&["SELECT"]),
             allowed_prefixes: Vec::new(),
+            locked_setup_sql: Vec::new(),
         })
         .err()
         .unwrap();
@@ -4648,6 +5112,224 @@ mod tests {
             .unwrap_or_else(|error| panic!("{sql}: {error}"))
     }
 
+    /// A query request whose `locked_setup_sql` holds `locked` and whose `setup_sql` holds `setup`.
+    fn locked_setup_request(sql: &str, setup: Option<&str>, locked: &[&str]) -> QueryRequest {
+        QueryRequest {
+            sql: sql.to_string(),
+            s3_endpoint: "http://127.0.0.1:9".to_string(),
+            s3_region: None,
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_use_ssl: None,
+            s3_url_style: None,
+            setup_sql: setup.map(str::to_string),
+            typed_values: true,
+            followup_sql: None,
+            arrow_ipc: false,
+            allowed_statement_types: types(&["SELECT"]),
+            allowed_prefixes: Vec::new(),
+            locked_setup_sql: locked.iter().map(|view| view.to_string()).collect(),
+        }
+    }
+
+    /// A listener on 127.0.0.1 that counts the connections it accepts until it is dropped.
+    struct CountingListener {
+        port: u16,
+        accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CountingListener {
+        fn start() -> CountingListener {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = accepted.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    drop(stream);
+                }
+            });
+            CountingListener { port, accepted }
+        }
+
+        fn accepted(&self) -> usize {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            self.accepted.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn test_a_locked_setup_view_binds_its_reads_under_the_lockdown() {
+        if let Err(error) = preflight() {
+            eprintln!("skipped, httpfs is not available: {error}");
+            return;
+        }
+        let view = |port: u16| {
+            format!(
+                "CREATE VIEW remote AS SELECT * FROM read_csv('http://127.0.0.1:{port}/data.csv')"
+            )
+        };
+        let locked = CountingListener::start();
+        let error = execute_query_returning(locked_setup_request(
+            "SELECT 1 AS one",
+            None,
+            &[&view(locked.port)],
+        ))
+        .err()
+        .expect("a view reading a host the request may not reach is refused");
+        assert_eq!(locked.accepted(), 0, "{error:#}");
+
+        // The same view in setup_sql binds before the lockdown, and reaches the listener.
+        let open = CountingListener::start();
+        let _ = execute_query_returning(locked_setup_request(
+            "SELECT 1 AS one",
+            Some(&format!("{};", view(open.port))),
+            &[],
+        ));
+        assert!(open.accepted() > 0);
+    }
+
+    /// An Iceberg table's metadata, readable under a listed prefix, naming its manifest list on a
+    /// host the request may not reach. Its view, defined in `locked_setup_sql`, reads nothing from
+    /// that host as it binds; defined in `setup_sql`, before the lockdown, it does.
+    #[test]
+    fn test_a_locked_setup_iceberg_view_reads_its_manifest_list_under_the_lockdown() {
+        if let Err(error) = preflight() {
+            eprintln!("skipped, httpfs is not available: {error}");
+            return;
+        }
+        if let Err(error) = open_conn().and_then(|conn| Ok(conn.execute_batch("INSTALL iceberg;")?))
+        {
+            eprintln!("skipped, iceberg is not available: {error}");
+            return;
+        }
+        let metadata = |dir: &std::path::Path, port: u16| {
+            let path = dir.join("v1.metadata.json");
+            let manifest_list = format!("http://127.0.0.1:{port}/t/metadata/snap-1.avro");
+            std::fs::write(
+                &path,
+                serde_json::json!({
+                    "format-version": 2, "table-uuid": "00000000-0000-0000-0000-000000000000",
+                    "location": dir.to_str().unwrap(), "last-sequence-number": 1,
+                    "last-updated-ms": 0, "last-column-id": 1, "current-schema-id": 0,
+                    "schemas": [{"type": "struct", "schema-id": 0,
+                        "fields": [{"id": 1, "name": "id", "required": false, "type": "long"}]}],
+                    "default-spec-id": 0, "partition-specs": [{"spec-id": 0, "fields": []}],
+                    "last-partition-id": 999, "default-sort-order-id": 0,
+                    "sort-orders": [{"order-id": 0, "fields": []}], "properties": {},
+                    "current-snapshot-id": 1,
+                    "snapshots": [{"snapshot-id": 1, "sequence-number": 1, "timestamp-ms": 0,
+                        "summary": {"operation": "append"}, "manifest-list": manifest_list,
+                        "schema-id": 0}],
+                    "snapshot-log": [], "metadata-log": []
+                })
+                .to_string(),
+            )
+            .unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let request = |dir: &std::path::Path, setup: Option<String>, locked: Vec<String>| {
+            let mut request = locked_setup_request("SELECT 1 AS one", None, &[]);
+            request.setup_sql = Some(format!("LOAD iceberg; {}", setup.unwrap_or_default()));
+            request.locked_setup_sql = locked;
+            request.allowed_prefixes = vec![format!("{}/", dir.to_str().unwrap())];
+            request
+        };
+        let view = |path: &str| format!("CREATE VIEW t AS SELECT * FROM iceberg_scan('{path}')");
+
+        let locked_dir =
+            std::env::temp_dir().join(format!("floci-locked-iceberg-{}", std::process::id()));
+        std::fs::create_dir_all(&locked_dir).unwrap();
+        let locked = CountingListener::start();
+        let path = metadata(&locked_dir, locked.port);
+        let outcome = execute_query_returning(request(&locked_dir, None, vec![view(&path)]));
+        assert!(outcome.is_err(), "the view's manifest list was read");
+        assert_eq!(locked.accepted(), 0, "{:#}", outcome.err().unwrap());
+
+        let open_dir =
+            std::env::temp_dir().join(format!("floci-open-iceberg-{}", std::process::id()));
+        std::fs::create_dir_all(&open_dir).unwrap();
+        let open = CountingListener::start();
+        let path = metadata(&open_dir, open.port);
+        let _ = execute_query_returning(request(
+            &open_dir,
+            Some(format!("{};", view(&path))),
+            vec![],
+        ));
+        assert!(open.accepted() > 0);
+        let _ = std::fs::remove_dir_all(&locked_dir);
+        let _ = std::fs::remove_dir_all(&open_dir);
+    }
+
+    #[test]
+    fn test_a_locked_setup_view_is_read_by_the_request() {
+        if let Err(error) = preflight() {
+            eprintln!("skipped, httpfs is not available: {error}");
+            return;
+        }
+        let output = execute_query_returning(locked_setup_request(
+            "SELECT x FROM answers ORDER BY x",
+            Some("CREATE SCHEMA s;"),
+            &[
+                "CREATE VIEW s.answers AS SELECT 42 AS x",
+                "/* a comment */ CREATE OR REPLACE VIEW answers AS SELECT x FROM s.answers",
+            ],
+        ))
+        .unwrap();
+        assert_eq!(output.rows.len(), 1);
+        assert_eq!(output.rows[0]["x"], serde_json::json!(42));
+    }
+
+    #[test]
+    fn test_locked_setup_runs_view_definitions_alone() {
+        if let Err(error) = preflight() {
+            eprintln!("skipped, httpfs is not available: {error}");
+            return;
+        }
+        for statement in [
+            "CREATE SECRET s (TYPE s3, KEY_ID 'k', SECRET 's', ENDPOINT '127.0.0.1:1')",
+            "CREATE OR REPLACE SECRET s (TYPE s3)",
+            "COPY (SELECT 1) TO 's3://bucket/key.csv'",
+            "INSERT INTO t VALUES (1)",
+            "ATTACH ':memory:' AS other",
+            "LOAD httpfs",
+            "INSTALL httpfs",
+            "SET enable_external_access = true",
+            "RESET lock_configuration",
+            "PRAGMA version",
+            "CALL pragma_version()",
+            "CREATE TABLE t2 AS SELECT 1 AS x",
+            "CREATE MACRO m() AS TABLE SELECT 1",
+            "CREATE TEMP VIEW v AS SELECT 1",
+            "SELECT 1",
+        ] {
+            let error = execute_query_returning(locked_setup_request(
+                "SELECT 1 AS one",
+                Some("CREATE TABLE t (x INTEGER);"),
+                &[statement],
+            ))
+            .err()
+            .unwrap_or_else(|| panic!("{statement} ran"));
+            assert!(
+                format!("{error:#}").contains(LOCKED_SETUP_ONLY_VIEWS),
+                "{statement}: {error:#}"
+            );
+        }
+        // An entry is one statement, a view and something else after it included.
+        let error = execute_query_returning(locked_setup_request(
+            "SELECT 1 AS one",
+            None,
+            &["CREATE VIEW v AS SELECT 1; CREATE SECRET s (TYPE s3)"],
+        ))
+        .err()
+        .expect("two statements in one entry are refused");
+        assert!(
+            format!("{error:#}").contains("exactly one SQL statement"),
+            "{error:#}"
+        );
+    }
+
     #[test]
     fn test_zoned_timestamp_alias_reaches_a_locked_down_request() {
         if let Err(error) = preflight() {
@@ -4674,6 +5356,7 @@ mod tests {
             arrow_ipc: false,
             allowed_statement_types: vec!["SELECT".to_string()],
             allowed_prefixes: Vec::new(),
+            locked_setup_sql: Vec::new(),
         })
         .unwrap();
         let type_names = |columns: &[Column]| -> Vec<String> {

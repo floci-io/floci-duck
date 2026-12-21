@@ -21,6 +21,12 @@ pub struct ExecuteRequest {
     /// Path prefixes the statements may read and write besides `s3://`; none may be empty.
     #[serde(default)]
     pub allowed_prefixes: Vec<String>,
+    /// View definitions run once the request is locked down, before `sql`: each entry exactly
+    /// one `CREATE VIEW` or `CREATE OR REPLACE VIEW` statement, and nothing else. The reads a view
+    /// binds when it is created then go through the same limits as the request's own statements,
+    /// which `setup_sql`, run before the lockdown, does not.
+    #[serde(default)]
+    pub locked_setup_sql: Vec<String>,
 }
 
 /// Every caller that does not say otherwise may run queries only.
@@ -65,6 +71,12 @@ pub struct QueryRequest {
     /// Path prefixes the statements may read and write besides `s3://`; none may be empty.
     #[serde(default)]
     pub allowed_prefixes: Vec<String>,
+    /// View definitions run once the request is locked down, before `sql`: each entry exactly
+    /// one `CREATE VIEW` or `CREATE OR REPLACE VIEW` statement, and nothing else. The reads a view
+    /// binds when it is created then go through the same limits as the request's own statements,
+    /// which `setup_sql`, run before the lockdown, does not.
+    #[serde(default)]
+    pub locked_setup_sql: Vec<String>,
 }
 
 /// A result as Arrow IPC: one encapsulated schema message and one encapsulated record batch
@@ -94,6 +106,16 @@ pub struct Column {
     pub name: String,
     #[serde(rename = "type")]
     pub type_name: String,
+    /// The JSON row key when it differs from the original SQL name. Omitted for unique names
+    /// and Arrow results, so existing metadata consumers still see the original names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row_key: Option<String>,
+}
+
+impl Column {
+    pub fn json_key(&self) -> &str {
+        self.row_key.as_deref().unwrap_or(&self.name)
+    }
 }
 
 #[derive(Serialize)]
