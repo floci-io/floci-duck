@@ -118,7 +118,7 @@ bytes, cannot be read, is not UTF-8, holds no token or holds more than one line,
 `FLOCI_DUCK_TOKEN` and `FLOCI_DUCK_TOKEN_FILE` are set.
 
 Either way, the token must be one an `Authorization` header can carry: printable ASCII, spaces and
-tabs allowed inside it but not at either end. floci-duck refuses to start with any other token
+tabs allowed inside it and at its start but not at its end. floci-duck refuses to start with any other token
 (one with a NUL or a non-ASCII character, say), which no request could present.
 
 ---

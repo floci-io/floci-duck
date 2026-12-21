@@ -81,18 +81,19 @@ pub fn token_from_file(path: &Path) -> Result<Arc<str>, String> {
 
 /// Why a token that no request could present is refused, for `{source}`.
 const UNPRESENTABLE: &str = "{source} holds a token an Authorization header cannot carry: use \
-     printable ASCII, with no space or tab at either end";
+     printable ASCII, with no space or tab at its end";
 
 /// Whether a request can present `token` in `Authorization: Bearer <token>`: printable ASCII,
-/// spaces and tabs allowed inside it, as [`authorized`] reads the header (a header value that is
-/// not visible ASCII is never compared, and one ending in a space or tab arrives without it). A
-/// token with a NUL or any non-ASCII character would let floci-duck start and then answer every
-/// request with 401.
+/// spaces and tabs allowed inside it and at its start, as [`authorized`] reads the header (a header
+/// value that is not visible ASCII is never compared; the first space after `Bearer` is the
+/// separator, so a token's leading spaces and tabs follow it, while a value ending in a space or tab
+/// arrives without it). A token with a NUL or any non-ASCII character would let floci-duck start and
+/// then answer every request with 401.
 fn presentable(token: &str) -> bool {
     token
         .bytes()
         .all(|byte| byte == b' ' || byte == b'\t' || (0x21..=0x7e).contains(&byte))
-        && token.trim_matches([' ', '\t']) == token
+        && token.trim_end_matches([' ', '\t']) == token
 }
 
 /// The token in `FLOCI_DUCK_TOKEN`, `None` when the variable is not set. A variable that is set but
@@ -261,7 +262,6 @@ mod tests {
             ("not-utf8", b"\xff\xfe"),
             ("nul", b"s3c\0ret"),
             ("non-ascii", "s3cr\u{e9}t".as_bytes()),
-            ("leading-space", b" s3cret"),
             ("trailing-tab", b"s3cret\t\n"),
             ("oversized", oversized.as_slice()),
         ] {
@@ -309,7 +309,7 @@ mod tests {
 
     #[test]
     fn test_a_token_variable_a_bearer_header_cannot_carry_is_an_error() {
-        for value in ["s3c\0ret", "s3cr\u{e9}t", " s3cret", "s3cret\t"] {
+        for value in ["s3c\0ret", "s3cr\u{e9}t", "s3cret ", "s3cret\t"] {
             let error = token_from(Some(OsString::from(value))).unwrap_err();
             assert!(error.starts_with("FLOCI_DUCK_TOKEN "), "{value:?}: {error}");
             assert!(!error.contains("s3c"), "{value:?}: {error}");
@@ -319,6 +319,34 @@ mod tests {
             Ok(Some(Arc::from("s3 cr\tet")))
         );
         assert!(authorized(&headers(Some("Bearer s3 cr\tet")), "s3 cr\tet"));
+    }
+
+    /// The first space after `Bearer` is the separator, so a token's own leading spaces and tabs are
+    /// presented after it, and a token that starts with one is as usable as it was before tokens were
+    /// checked.
+    #[test]
+    fn test_a_token_starting_with_a_space_or_tab_is_kept_and_presented_after_the_separator() {
+        for token in [" s3cret", "\ts3cret", "  s3 cret"] {
+            assert_eq!(
+                token_from(Some(OsString::from(token))),
+                Ok(Some(Arc::from(token))),
+                "{token:?}"
+            );
+            let header = format!("Bearer {token}");
+            assert!(
+                authorized(&headers(Some(header.as_str())), token),
+                "{token:?}"
+            );
+            assert!(
+                !authorized(&headers(Some(header.as_str())), token.trim_start()),
+                "{token:?}"
+            );
+        }
+        let dir = TempDir::new();
+        assert_eq!(
+            token_from_file(&dir.file("leading-space", b" s3cret\n")).as_deref(),
+            Ok(" s3cret")
+        );
     }
 
     #[test]
