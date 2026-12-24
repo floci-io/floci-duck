@@ -1,3 +1,10 @@
+# [1.3.0](https://github.com/floci-io/floci-duck/compare/1.2.0...1.3.0) (2026-12-24)
+
+
+### Features
+
+* **auth:** allow the token to be supplied from a file ([#27](https://github.com/floci-io/floci-duck/issues/27)) ([d4b9a6c](https://github.com/floci-io/floci-duck/commit/d4b9a6c91f58f86157541bd36c73e156f086d15d))
+
 # [1.2.0](https://github.com/floci-io/floci-duck/compare/1.1.3...1.2.0) (2026-12-20)
 
 
