@@ -1927,7 +1927,7 @@ fn open_conn() -> anyhow::Result<Database> {
     conn.execute_batch(
         "CREATE MACRO json_extract_array(input_json, json_path := '$') AS (
             cast_to_type(
-              list_transform(json_extract(input_json, json_path)::JSON[], value -> CAST(value AS VARCHAR)),
+              list_transform(json_extract(input_json, json_path)::JSON[], lambda value: CAST(value AS VARCHAR)),
               [input_json][1:0]
             )
         );",
@@ -1982,6 +1982,16 @@ fn open_database_with(settings: &[(&CStr, &CStr)]) -> anyhow::Result<duckdb::ffi
         ) != ffi::DuckDBSuccess
         {
             anyhow::bail!("could not turn off persistent secrets");
+        }
+        // DuckDB 2.0 refuses the `x -> ...` lambda syntax unless told otherwise. Clients' SQL keeps
+        // reading as it did with DuckDB 1.x; floci-duck's own SQL uses `lambda x: ...`.
+        if ffi::duckdb_set_config(
+            config.handle,
+            c"lambda_syntax".as_ptr(),
+            c"ENABLE_SINGLE_ARROW".as_ptr(),
+        ) != ffi::DuckDBSuccess
+        {
+            anyhow::bail!("could not keep the single-arrow lambda syntax");
         }
         for (name, value) in settings {
             if ffi::duckdb_set_config(config.handle, name.as_ptr(), value.as_ptr())
@@ -2114,7 +2124,7 @@ fn reachable(s3_endpoint: &str, use_ssl: bool, url_style: &str, prefixes: &[Stri
 /// and nothing but local paths allowed.
 const LOCKED_WITHOUT_URLS: &str = "SELECT NOT current_setting('enable_external_access') \
      AND len(list_filter(current_setting('allowed_directories') || current_setting('allowed_paths'), \
-     path -> NOT starts_with(path, '/'))) = 0";
+     lambda path: NOT starts_with(path, '/'))) = 0";
 
 /// Confines the request's own SQL once the trusted setup has run: files and URLs only under
 /// `s3://` and `allowed_prefixes`, HTTP only to the hosts `reachable` allows, through a proxy (see
@@ -2451,7 +2461,7 @@ fn run_statement_arrow(
     allowed: &[String],
 ) -> anyhow::Result<(Vec<Column>, ArrowIpc)> {
     use arrow_ipc::writer::{
-        CompressionContext, DictionaryTracker, IpcDataGenerator, IpcWriteOptions, write_message,
+        DictionaryTracker, IpcDataGenerator, IpcWriteContext, IpcWriteOptions, write_message,
     };
 
     let statement = session.prepare_allowed(sql, allowed)?;
@@ -2461,7 +2471,7 @@ fn run_statement_arrow(
     let generator = IpcDataGenerator::default();
     let options = IpcWriteOptions::default();
     let mut tracker = DictionaryTracker::new(false);
-    let mut compression = CompressionContext::default();
+    let mut compression = IpcWriteContext::default();
 
     let mut schema_bytes = Vec::new();
     let encoded_schema =
@@ -4048,13 +4058,14 @@ mod tests {
         }
     }
 
-    /// Match the existing request tests: run when extensions are available, skip otherwise.
+    /// Match the existing request tests: run when extensions are available, skip otherwise
+    /// ([`extension_unavailable`]).
     fn request_extensions() -> bool {
         static INSTALLED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
         match INSTALLED.get_or_init(|| preflight().map_err(|error| error.to_string())) {
             Ok(()) => true,
             Err(error) => {
-                eprintln!("skipped request-level test, extensions are not available: {error}");
+                extension_unavailable("httpfs", error);
                 false
             }
         }
@@ -4265,6 +4276,16 @@ mod tests {
             session,
             _conn: conn,
         }
+    }
+
+    /// Skips a test whose extension could not be installed, as without network access, unless
+    /// `FLOCI_DUCK_TEST_REQUIRE_EXTENSIONS` is set, as CI sets it: there it fails instead, so the
+    /// test cannot pass without running.
+    fn extension_unavailable(extension: &str, error: impl std::fmt::Display) {
+        if std::env::var_os("FLOCI_DUCK_TEST_REQUIRE_EXTENSIONS").is_some() {
+            panic!("{extension} could not be installed: {error}");
+        }
+        eprintln!("skipped, {extension} is not available: {error}");
     }
 
     fn types(names: &[&str]) -> Vec<String> {
@@ -4595,7 +4616,7 @@ mod tests {
         match session.execute_batch("INSTALL httpfs; LOAD httpfs;") {
             Ok(()) => true,
             Err(error) => {
-                eprintln!("skipped, httpfs is not available: {error}");
+                extension_unavailable("httpfs", error);
                 false
             }
         }
@@ -4662,19 +4683,39 @@ mod tests {
         );
 
         // An S3 path naming another endpoint in its query string, and a redirect away from the
-        // listed prefix, never reach the other host.
+        // listed prefix, never reach the other host. DuckDB 2.0 reads such a path's query string as
+        // part of its key, from the request's own endpoint: each read goes there, for that key.
         let other_endpoint = format!("127.0.0.1:{}", other.port);
-        for sql in [
-            format!(
-                "SELECT content FROM read_text('s3://latest/meta-data?s3_endpoint={other_endpoint}')"
+        let encoded_endpoint = other_endpoint.replace(':', "%3A");
+        for (sql, path) in [
+            (
+                format!(
+                    "SELECT content FROM read_text('s3://latest/meta-data?s3_endpoint={other_endpoint}')"
+                ),
+                format!("/latest/meta-data%3Fs3_endpoint%3D{encoded_endpoint} "),
             ),
-            format!(
-                "SELECT content FROM read_text('s3://bucket/**?s3_endpoint={other_endpoint}&s3_url_style=path')"
+            (
+                format!(
+                    "SELECT content FROM read_text('s3://bucket/**?s3_endpoint={other_endpoint}&s3_url_style=path')"
+                ),
+                "/bucket/?".to_string(),
             ),
-            format!("SELECT content FROM read_text('{endpoint}/staging/redirect')"),
         ] {
-            assert!(text(&sql).is_err(), "{sql}");
+            let before = origin.requests().len();
+            let _ = text(&sql);
+            let read = origin.requests()[before..].to_vec();
+            assert!(!read.is_empty(), "{sql}");
+            for head in &read {
+                let line = head.lines().next().unwrap_or_default();
+                let target = line
+                    .split_once(' ')
+                    .map(|(_, rest)| rest)
+                    .unwrap_or_default();
+                assert!(target.starts_with(path.as_str()), "{sql}: {line}");
+            }
         }
+        let redirect = format!("SELECT content FROM read_text('{endpoint}/staging/redirect')");
+        assert!(text(&redirect).is_err(), "{redirect}");
         assert!(other.requests().is_empty(), "{:?}", other.requests());
 
         // The proxy setting is locked with the rest.
@@ -4786,10 +4827,107 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An Iceberg table whose manifest list names a manifest the store does not hold fails the
+    /// request that reads it, with an error naming the manifest, and the process serves the next.
+    #[test]
+    fn test_a_missing_iceberg_manifest_fails_only_the_request_reading_it() {
+        if let Err(error) = preflight() {
+            extension_unavailable("httpfs", error);
+            return;
+        }
+        if let Err(error) = open_conn().and_then(|conn| Ok(conn.execute_batch("INSTALL iceberg;")?))
+        {
+            extension_unavailable("iceberg", error);
+            return;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        // Made by this run alone (create_dir fails on one that exists), so only it is removed.
+        let dir = std::env::temp_dir().join(format!(
+            "floci-iceberg-missing-{}-{nanos:08x}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        // The fixture's manifest list names FIXTURE_MISSING/m1.avro. Each run names a directory of
+        // its own instead, one of the same length, so the Avro encoding (null codec) holds: it is
+        // never made, so the manifest is missing, and nothing outside this run is touched.
+        const FIXTURE_MISSING: &[u8] = b"/tmp/floci-duck-missing-manifest";
+        let missing = format!(
+            "/tmp/floci-duck-missing-{:08x}",
+            std::process::id().rotate_left(16) ^ nanos
+        );
+        assert_eq!(missing.len(), FIXTURE_MISSING.len());
+        assert!(
+            !std::path::Path::new(&missing).exists(),
+            "{missing} must not exist"
+        );
+        let fixture = include_bytes!("testdata/missing-manifest-list.avro");
+        let at = fixture
+            .windows(FIXTURE_MISSING.len())
+            .position(|window| window == FIXTURE_MISSING)
+            .expect("the fixture names its missing manifest's directory");
+        let mut list = fixture.to_vec();
+        list[at..at + FIXTURE_MISSING.len()].copy_from_slice(missing.as_bytes());
+        let manifest_list = dir.join("snap-1.avro");
+        std::fs::write(&manifest_list, list).unwrap();
+        let metadata = dir.join("v1.metadata.json");
+        std::fs::write(
+            &metadata,
+            serde_json::json!({
+                "format-version": 2, "table-uuid": "00000000-0000-0000-0000-000000000000",
+                "location": dir.to_str().unwrap(), "last-sequence-number": 1, "last-updated-ms": 0,
+                "last-column-id": 1, "current-schema-id": 0,
+                "schemas": [{"type": "struct", "schema-id": 0,
+                    "fields": [{"id": 1, "name": "id", "required": false, "type": "long"}]}],
+                "default-spec-id": 0, "partition-specs": [{"spec-id": 0, "fields": []}],
+                "last-partition-id": 999, "default-sort-order-id": 0,
+                "sort-orders": [{"order-id": 0, "fields": []}], "properties": {},
+                "current-snapshot-id": 1,
+                "snapshots": [{"snapshot-id": 1, "sequence-number": 1, "timestamp-ms": 0,
+                    "summary": {"operation": "append"},
+                    "manifest-list": manifest_list.to_str().unwrap(), "schema-id": 0}],
+                "snapshot-log": [], "metadata-log": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let request = |sql: &str, setup: &str| QueryRequest {
+            sql: sql.to_string(),
+            s3_endpoint: "http://127.0.0.1:9".to_string(),
+            s3_region: None,
+            s3_access_key: None,
+            s3_secret_key: None,
+            s3_use_ssl: None,
+            s3_url_style: None,
+            setup_sql: Some(setup.to_string()),
+            typed_values: true,
+            followup_sql: None,
+            arrow_ipc: false,
+            allowed_statement_types: types(&["SELECT"]),
+            allowed_prefixes: vec![format!("{}/", dir.to_str().unwrap()), format!("{missing}/")],
+            locked_setup_sql: Vec::new(),
+        };
+        let error = execute_query_returning(request(
+            "SELECT id FROM t",
+            &format!(
+                "LOAD iceberg; CREATE VIEW t AS SELECT * FROM iceberg_scan('{}');",
+                metadata.to_str().unwrap()
+            ),
+        ))
+        .err()
+        .expect("a table whose manifest is missing cannot be read");
+        assert!(format!("{error:#}").contains("m1.avro"), "{error:#}");
+        let output = execute_query_returning(request("SELECT 1 AS one", "")).unwrap();
+        assert_eq!(output.rows[0]["one"], serde_json::json!(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_requests_run_setup_before_the_lockdown() {
         if let Err(error) = preflight() {
-            eprintln!("skipped, httpfs is not available: {error}");
+            extension_unavailable("httpfs", error);
             return;
         }
         let request = |sql: &str, setup: &str, allowed: &[&str]| QueryRequest {
@@ -5054,7 +5192,7 @@ mod tests {
     #[test]
     fn test_a_locked_setup_view_binds_its_reads_under_the_lockdown() {
         if let Err(error) = preflight() {
-            eprintln!("skipped, httpfs is not available: {error}");
+            extension_unavailable("httpfs", error);
             return;
         }
         let view = |port: u16| {
@@ -5083,17 +5221,19 @@ mod tests {
     }
 
     /// An Iceberg table's metadata, readable under a listed prefix, naming its manifest list on a
-    /// host the request may not reach. Its view, defined in `locked_setup_sql`, reads nothing from
-    /// that host as it binds; defined in `setup_sql`, before the lockdown, it does.
+    /// host the request may not reach. Its view, defined in `locked_setup_sql`, is read under the
+    /// lockdown, which refuses the manifest list before anything reaches that host; with the host
+    /// listed, the same read reaches it. (Since DuckDB 2.0, `iceberg_scan` reads the manifest list
+    /// when the view is read, not when it binds.)
     #[test]
     fn test_a_locked_setup_iceberg_view_reads_its_manifest_list_under_the_lockdown() {
         if let Err(error) = preflight() {
-            eprintln!("skipped, httpfs is not available: {error}");
+            extension_unavailable("httpfs", error);
             return;
         }
         if let Err(error) = open_conn().and_then(|conn| Ok(conn.execute_batch("INSTALL iceberg;")?))
         {
-            eprintln!("skipped, iceberg is not available: {error}");
+            extension_unavailable("iceberg", error);
             return;
         }
         let metadata = |dir: &std::path::Path, port: u16| {
@@ -5121,21 +5261,23 @@ mod tests {
             .unwrap();
             path.to_str().unwrap().to_string()
         };
-        let request = |dir: &std::path::Path, setup: Option<String>, locked: Vec<String>| {
-            let mut request = locked_setup_request("SELECT 1 AS one", None, &[]);
-            request.setup_sql = Some(format!("LOAD iceberg; {}", setup.unwrap_or_default()));
-            request.locked_setup_sql = locked;
+        let request = |dir: &std::path::Path, path: &str, also_allowed: Option<String>| {
+            let mut request = locked_setup_request("SELECT count(*) AS n FROM t", None, &[]);
+            request.setup_sql = Some("LOAD iceberg;".to_string());
+            request.locked_setup_sql = vec![format!(
+                "CREATE VIEW t AS SELECT * FROM iceberg_scan('{path}')"
+            )];
             request.allowed_prefixes = vec![format!("{}/", dir.to_str().unwrap())];
+            request.allowed_prefixes.extend(also_allowed);
             request
         };
-        let view = |path: &str| format!("CREATE VIEW t AS SELECT * FROM iceberg_scan('{path}')");
 
         let locked_dir =
             std::env::temp_dir().join(format!("floci-locked-iceberg-{}", std::process::id()));
         std::fs::create_dir_all(&locked_dir).unwrap();
         let locked = CountingListener::start();
         let path = metadata(&locked_dir, locked.port);
-        let outcome = execute_query_returning(request(&locked_dir, None, vec![view(&path)]));
+        let outcome = execute_query_returning(request(&locked_dir, &path, None));
         assert!(outcome.is_err(), "the view's manifest list was read");
         assert_eq!(locked.accepted(), 0, "{:#}", outcome.err().unwrap());
 
@@ -5146,10 +5288,10 @@ mod tests {
         let path = metadata(&open_dir, open.port);
         let _ = execute_query_returning(request(
             &open_dir,
-            Some(format!("{};", view(&path))),
-            vec![],
+            &path,
+            Some(format!("http://127.0.0.1:{}/t/", open.port)),
         ));
-        assert!(open.accepted() > 0);
+        assert!(open.accepted() > 0, "the listed host was not reached");
         let _ = std::fs::remove_dir_all(&locked_dir);
         let _ = std::fs::remove_dir_all(&open_dir);
     }
@@ -5157,7 +5299,7 @@ mod tests {
     #[test]
     fn test_a_locked_setup_view_is_read_by_the_request() {
         if let Err(error) = preflight() {
-            eprintln!("skipped, httpfs is not available: {error}");
+            extension_unavailable("httpfs", error);
             return;
         }
         let output = execute_query_returning(locked_setup_request(
@@ -5176,7 +5318,7 @@ mod tests {
     #[test]
     fn test_locked_setup_runs_view_definitions_alone() {
         if let Err(error) = preflight() {
-            eprintln!("skipped, httpfs is not available: {error}");
+            extension_unavailable("httpfs", error);
             return;
         }
         for statement in [
@@ -5225,7 +5367,7 @@ mod tests {
     #[test]
     fn test_zoned_timestamp_alias_reaches_a_locked_down_request() {
         if let Err(error) = preflight() {
-            eprintln!("skipped, httpfs is not available: {error}");
+            extension_unavailable("httpfs", error);
             return;
         }
         // The alias is named in the setup, the query and the follow-up, and each runs on the
@@ -5780,13 +5922,6 @@ mod tests {
                  INTERVAL 1 HOUR PRECEDING AND CURRENT ROW) AS c FROM zt)",
                 "61",
             ),
-            (
-                "SELECT count(l)::VARCHAR FROM (SELECT lag(z, 1, TIMESTAMPTZ '2000-01-01 00:00:00+00') \
-                 OVER (ORDER BY i) AS l FROM zt)",
-                "SELECT count(l)::VARCHAR FROM (SELECT lag(z, 1, CAST(TIMESTAMPTZ '2000-01-01 00:00:00+00' \
-                 AS tstz_Asia_sTokyo)) OVER (ORDER BY i) AS l FROM zt)",
-                "300",
-            ),
             // The casts ICU registers for the base type are not found for an alias.
             (
                 "SELECT CAST(z AS DATE)::VARCHAR FROM zt WHERE i = 0",
@@ -5799,6 +5934,15 @@ mod tests {
                 "{failing}"
             );
             assert_eq!(zoned_text(&conn, working), expected, "{working}");
+        }
+        // DuckDB 2.0 casts a lag's default to the alias itself, so either form of it works.
+        for lag in [
+            "SELECT count(l)::VARCHAR FROM (SELECT lag(z, 1, TIMESTAMPTZ '2000-01-01 00:00:00+00') \
+             OVER (ORDER BY i) AS l FROM zt)",
+            "SELECT count(l)::VARCHAR FROM (SELECT lag(z, 1, CAST(TIMESTAMPTZ '2000-01-01 00:00:00+00' \
+             AS tstz_Asia_sTokyo)) OVER (ORDER BY i) AS l FROM zt)",
+        ] {
+            assert_eq!(zoned_text(&conn, lag), "300", "{lag}");
         }
         // A string that names its zone is read by ICU's cast, which an alias does not get.
         assert!(
