@@ -4048,13 +4048,13 @@ mod tests {
         }
     }
 
-    /// Match the existing request tests: run when extensions are available, skip otherwise.
+    /// Require extensions in CI; allow offline local runs to skip unavailable prerequisites.
     fn request_extensions() -> bool {
         static INSTALLED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
         match INSTALLED.get_or_init(|| preflight().map_err(|error| error.to_string())) {
             Ok(()) => true,
             Err(error) => {
-                eprintln!("skipped request-level test, extensions are not available: {error}");
+                extension_unavailable("httpfs", error);
                 false
             }
         }
@@ -4264,6 +4264,90 @@ mod tests {
             _egress: lock_down(&session, &[], Allowed::default()).unwrap(),
             session,
             _conn: conn,
+        }
+    }
+
+    /// Offline local runs may skip missing extensions; CI requires their assertions to run.
+    fn extension_unavailable(extension: &str, error: impl std::fmt::Display) {
+        if std::env::var_os("FLOCI_DUCK_TEST_REQUIRE_EXTENSIONS").is_some() {
+            panic!("{extension} could not be installed: {error}");
+        }
+        eprintln!("skipped, {extension} is not available: {error}");
+    }
+
+    #[test]
+    fn test_unavailable_extensions_fail_only_when_required() {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::process::Command;
+        use uuid::Uuid;
+
+        const CHILD: &str = "_FLOCI_DUCK_TEST_EXTENSION_POLICY_CHILD";
+        const REQUIRED: &str = "FLOCI_DUCK_TEST_REQUIRE_EXTENSIONS";
+        if std::env::var_os(CHILD).is_some() {
+            // The parent points extension_directory at a regular file, so installation
+            // fails deterministically before any download or request assertion runs.
+            assert!(!request_extensions());
+            return;
+        }
+
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!("floci-extension-policy-{}", Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        let fixture = Fixture(path);
+        let not_a_directory = fixture.0.join("extension-directory");
+        std::fs::write(
+            &not_a_directory,
+            b"controlled unavailable extension directory",
+        )
+        .unwrap();
+        let executable = std::env::current_exe().unwrap();
+        for required in [false, true] {
+            let mut command = Command::new(&executable);
+            command
+                .args([
+                    "--exact",
+                    "executor::tests::test_unavailable_extensions_fail_only_when_required",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("FLOCI_DUCK_EXT_DIR", &not_a_directory)
+                .env_remove(REQUIRED);
+            if required {
+                command.env(REQUIRED, "1");
+            }
+            let output = command.output().unwrap();
+            let details = format!(
+                "stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(details.contains("running 1 test"), "{details}");
+            assert_eq!(
+                output.status.success(),
+                !required,
+                "required={required}: {details}"
+            );
+            if required {
+                assert!(
+                    details.contains("httpfs could not be installed"),
+                    "{details}"
+                );
+            } else {
+                assert!(details.contains("skipped"), "{details}");
+            }
+            eprintln!(
+                "Controlled unavailable extension, required={required}: {}",
+                output.status
+            );
         }
     }
 
@@ -4595,7 +4679,7 @@ mod tests {
         match session.execute_batch("INSTALL httpfs; LOAD httpfs;") {
             Ok(()) => true,
             Err(error) => {
-                eprintln!("skipped, httpfs is not available: {error}");
+                extension_unavailable("httpfs", error);
                 false
             }
         }
@@ -4789,7 +4873,7 @@ mod tests {
     #[test]
     fn test_requests_run_setup_before_the_lockdown() {
         if let Err(error) = preflight() {
-            eprintln!("skipped, httpfs is not available: {error}");
+            extension_unavailable("httpfs", error);
             return;
         }
         let request = |sql: &str, setup: &str, allowed: &[&str]| QueryRequest {
@@ -5054,7 +5138,7 @@ mod tests {
     #[test]
     fn test_a_locked_setup_view_binds_its_reads_under_the_lockdown() {
         if let Err(error) = preflight() {
-            eprintln!("skipped, httpfs is not available: {error}");
+            extension_unavailable("httpfs", error);
             return;
         }
         let view = |port: u16| {
@@ -5088,12 +5172,12 @@ mod tests {
     #[test]
     fn test_a_locked_setup_iceberg_view_reads_its_manifest_list_under_the_lockdown() {
         if let Err(error) = preflight() {
-            eprintln!("skipped, httpfs is not available: {error}");
+            extension_unavailable("httpfs", error);
             return;
         }
         if let Err(error) = open_conn().and_then(|conn| Ok(conn.execute_batch("INSTALL iceberg;")?))
         {
-            eprintln!("skipped, iceberg is not available: {error}");
+            extension_unavailable("iceberg", error);
             return;
         }
         let metadata = |dir: &std::path::Path, port: u16| {
@@ -5157,7 +5241,7 @@ mod tests {
     #[test]
     fn test_a_locked_setup_view_is_read_by_the_request() {
         if let Err(error) = preflight() {
-            eprintln!("skipped, httpfs is not available: {error}");
+            extension_unavailable("httpfs", error);
             return;
         }
         let output = execute_query_returning(locked_setup_request(
@@ -5176,7 +5260,7 @@ mod tests {
     #[test]
     fn test_locked_setup_runs_view_definitions_alone() {
         if let Err(error) = preflight() {
-            eprintln!("skipped, httpfs is not available: {error}");
+            extension_unavailable("httpfs", error);
             return;
         }
         for statement in [
@@ -5225,7 +5309,7 @@ mod tests {
     #[test]
     fn test_zoned_timestamp_alias_reaches_a_locked_down_request() {
         if let Err(error) = preflight() {
-            eprintln!("skipped, httpfs is not available: {error}");
+            extension_unavailable("httpfs", error);
             return;
         }
         // The alias is named in the setup, the query and the follow-up, and each runs on the
