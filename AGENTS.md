@@ -44,8 +44,8 @@
 - **Variable substitution:** `{{key}}` placeholders in `sql` and `setup_sql` are replaced with values from the `variables` map before execution.
 
 ## Build & Deployment
-- **Targets:** `x86_64-unknown-linux-gnu` (amd64) and `aarch64-unknown-linux-gnu` (arm64), built inside `rust:slim-bookworm` to match the glibc version of the runtime image.
-- **Base Image:** `gcr.io/distroless/cc-debian12` (minimal, non-root, includes glibc).
+- **Targets:** `x86_64-unknown-linux-gnu` (amd64) and `aarch64-unknown-linux-gnu` (arm64), built inside `rust:slim-trixie` to match the glibc version of the runtime image.
+- **Base Image:** `gcr.io/distroless/cc-debian13` (minimal, non-root, includes glibc).
 - **CI:** `semver.yml` runs semantic-release on push to main, creating a version tag. `release.yml` triggers on that tag to build binaries and push a multi-arch Docker image.
 
 ## Local Development Stack (`docker-compose.yml`)
