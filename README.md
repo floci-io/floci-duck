@@ -480,10 +480,14 @@ Pull requests run Rust tests, Rust formatting checks, and CLI regression tests t
 workflow. Run the same checks locally with:
 
 ```bash
-cargo test --locked
+FLOCI_DUCK_TEST_REQUIRE_EXTENSIONS=1 cargo test --locked
 cargo fmt --all -- --check
 python3 -m unittest discover -s tests -v
 ```
+
+CI sets `FLOCI_DUCK_TEST_REQUIRE_EXTENSIONS=1` so an unavailable `httpfs` or `iceberg`
+extension fails the affected test. Unset the variable for offline local runs, where those tests
+may skip with an explicit message. This setting is test-only and does not change server startup.
 
 The CLI regression tests need Python 3, Bash, and `jq`. They use deterministic curl responses
 and do not need a running sidecar or S3 service.
